@@ -2,7 +2,7 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     extract::{Request, State},
-    http::{Method, StatusCode, header},
+    http::{Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -225,6 +225,20 @@ async fn idempotency(State(state): State<AppState>, request: Request, next: Next
     }
 }
 
+async fn api_not_found(uri: Uri) -> Response {
+    let path = uri.path();
+    if !path.starts_with("/api") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        format!("no route for {path}"),
+    )
+    .with_hint("GET /api lists every route; GET /llms.txt has one example per route")
+    .into_response()
+}
+
 pub fn routes(app_state: AppState) -> Router {
     let idempotency_state = app_state.clone();
     let (app_router, api) = build_router(app_state);
@@ -236,6 +250,7 @@ pub fn routes(app_state: AppState) -> Router {
     app_router
         .merge(Redoc::with_url("/redoc", api))
         .merge(api_json_router)
+        .fallback(api_not_found)
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn(normalize_api_errors))
         .layer(middleware::from_fn_with_state(
@@ -246,7 +261,26 @@ pub fn routes(app_state: AppState) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_field;
+    use axum::body::to_bytes;
+    use axum::http::{StatusCode, Uri};
+
+    use super::{api_not_found, extract_field};
+
+    #[tokio::test]
+    async fn unmatched_api_routes_answer_the_error_envelope() {
+        let response = api_not_found(Uri::from_static("/api/tasks")).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(response.into_body(), 8 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "not_found");
+        assert_eq!(body["error"]["message"], "no route for /api/tasks");
+        assert!(body["error"]["hint"].is_string());
+
+        let outside = api_not_found(Uri::from_static("/nope")).await;
+        assert_eq!(outside.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(outside.into_body(), 8 * 1024).await.unwrap();
+        assert!(bytes.is_empty());
+    }
 
     #[test]
     fn extracts_the_offending_field() {

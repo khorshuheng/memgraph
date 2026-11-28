@@ -4,22 +4,21 @@ use std::sync::Arc;
 use crate::{
     config::PagingConfig,
     model::{
-        ChangeDraft, Edge, EdgeFilter, EdgePage, EdgeType, GraphExport, ImportDraft, ImportEdge,
-        ImportNode, ImportRef, ImportReport, Neighbor, NeighborDirection, Node, NodeFilter,
-        NodeKind, NodeKindProperty, NodePage, NodePatch, NodeRef, NodeSelector, NodeWithMetadata,
-        PackDraft, PackEdgeType, PackNodeKind, PackProperty, PackReport, PendingEdge, PendingNode,
-        Plan, PlanDraft, PlanTask, PlanTaskDraft, PropertyType, QueryOrder, QueryPage,
-        QueryRequest, QuerySelect, ReachFilter, SearchPage, SortDirection, TagUsage, TaskDraft,
-        TaskPatch, WorkDependency, WorkFilter, WorkPage, WorkRef, WorkStatus, WorkTask,
+        Edge, EdgeCondition, EdgeFilter, EdgePage, EdgeSetReport, EdgeType, GraphExport,
+        ImportDraft, ImportEdge, ImportNode, ImportRef, ImportReport, Neighbor, NeighborDirection,
+        Node, NodeFilter, NodeKind, NodeKindProperty, NodePage, NodePatch, NodeSelector,
+        NodeWithMetadata, PackDraft, PackEdgeType, PackNodeKind, PackProperty, PackReport,
+        PropertyType, QueryOrder, QueryPage, QueryRequest, QuerySelect, ReachFilter,
+        RelationDirection, SearchPage, SortDirection, TagUsage,
     },
-    repository::graph::{GraphRepository, IdempotencyReservation, WorkSnapshot},
+    repository::graph::{GraphRepository, IdempotencyReservation},
 };
 
 use super::error::ServiceError;
 
-const DEFAULT_DESCEND: &str = "part_of";
 const DESCEND_NONE: &str = "none";
 const MAX_BATCH_IDS: usize = 200;
+const MAX_EXPAND_GROUPS: usize = 8;
 const NODE_QUERY_FIELDS: [&str; 11] = [
     "id",
     "kind_id",
@@ -433,18 +432,25 @@ impl GraphService {
             )));
         }
         let edge_types = self.repository.list_edge_types().await?;
+        let defined = |name: &str| edge_types.iter().any(|edge_type| edge_type.name == name);
         if let Some(via) = &reach.via
-            && !edge_types.iter().any(|edge_type| &edge_type.name == via)
+            && !defined(via)
         {
             return Err(ServiceError::UnprocessableEntity(format!(
                 "edge type '{via}' is not defined"
             )));
         }
         let descend = match reach.descend.as_deref() {
-            None => Some(DEFAULT_DESCEND.to_string()),
+            None => {
+                return Err(ServiceError::UnprocessableEntity(
+                    "descend is required when within is set: name the hierarchy edge type, \
+                     or pass descend='none' to stop after the immediate neighbours"
+                        .to_string(),
+                ));
+            }
             Some(DESCEND_NONE) => None,
             Some(name) => {
-                if !edge_types.iter().any(|edge_type| edge_type.name == name) {
+                if !defined(name) {
                     return Err(ServiceError::UnprocessableEntity(format!(
                         "edge type '{name}' is not defined"
                     )));
@@ -456,6 +462,7 @@ impl GraphService {
             within: Some(within),
             via: reach.via.clone(),
             descend,
+            direction: reach.direction,
         })
     }
 
@@ -576,6 +583,61 @@ impl GraphService {
         }
     }
 
+    pub async fn replace_edge_set(
+        &self,
+        node_id: i64,
+        edge_type_name: &str,
+        direction: NeighborDirection,
+        neighbors: &[i64],
+    ) -> Result<EdgeSetReport, ServiceError> {
+        let outgoing = match direction {
+            NeighborDirection::Outgoing => true,
+            NeighborDirection::Incoming => false,
+            NeighborDirection::Both => {
+                return Err(ServiceError::UnprocessableEntity(
+                    "replacing an edge set takes direction=outgoing or direction=incoming"
+                        .to_string(),
+                ));
+            }
+        };
+        self.get_node(node_id).await?;
+        let edge_type = self
+            .repository
+            .list_edge_types()
+            .await?
+            .into_iter()
+            .find(|edge_type| edge_type.name == edge_type_name)
+            .ok_or_else(|| {
+                ServiceError::UnprocessableEntity(format!(
+                    "edge type '{edge_type_name}' is not defined"
+                ))
+            })?;
+        let mut unique = Vec::with_capacity(neighbors.len());
+        let mut seen = HashSet::new();
+        for neighbor in neighbors {
+            if seen.insert(*neighbor) {
+                unique.push(*neighbor);
+            }
+        }
+        if unique.len() > MAX_BATCH_IDS {
+            return Err(ServiceError::UnprocessableEntity(format!(
+                "at most {MAX_BATCH_IDS} neighbours are allowed per edge set"
+            )));
+        }
+        let kinds = self.node_kind_names(&unique).await?;
+        for neighbor in &unique {
+            if !kinds.contains_key(neighbor) {
+                return Err(ServiceError::UnprocessableEntity(format!(
+                    "neighbors references unknown node {neighbor}"
+                )));
+            }
+        }
+        self.repository
+            .replace_edge_set(node_id, edge_type.id, outgoing, &unique)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn neighbors(
         &self,
         node_id: i64,
@@ -601,499 +663,6 @@ impl GraphService {
             .map_err(ServiceError::from)
     }
 
-    pub async fn update_task(&self, task_id: i64, patch: &TaskPatch) -> Result<Node, ServiceError> {
-        self.update_task_with_version(task_id, patch, None).await
-    }
-
-    pub async fn update_task_checked(
-        &self,
-        task_id: i64,
-        patch: &TaskPatch,
-        expected_version: i64,
-    ) -> Result<Node, ServiceError> {
-        self.update_task_with_version(task_id, patch, Some(expected_version))
-            .await
-    }
-
-    async fn update_task_with_version(
-        &self,
-        task_id: i64,
-        patch: &TaskPatch,
-        expected_version: Option<i64>,
-    ) -> Result<Node, ServiceError> {
-        if patch.is_empty() {
-            return Err(ServiceError::UnprocessableEntity(
-                "provide at least one field, tag or wiring change".to_string(),
-            ));
-        }
-        let node = self.get_node(task_id).await?;
-        let task_kind = self.kind_id("task").await?;
-        if node.kind_id != task_kind {
-            return Err(ServiceError::UnprocessableEntity(format!(
-                "node {task_id} is not a task"
-            )));
-        }
-        let needs_wiring =
-            patch.parent.is_some() || patch.depends_on.is_some() || patch.affects.is_some();
-        if needs_wiring {
-            if patch.parent == Some(task_id) {
-                return Err(ServiceError::UnprocessableEntity(
-                    "a task cannot be its own parent".to_string(),
-                ));
-            }
-            let mut referenced = Vec::new();
-            if let Some(parent) = patch.parent {
-                referenced.push(parent);
-            }
-            if let Some(depends_on) = &patch.depends_on {
-                referenced.extend(depends_on.iter().copied());
-            }
-            if let Some(affects) = &patch.affects {
-                referenced.extend(affects.iter().copied());
-            }
-            let kinds = self.node_kind_names(&referenced).await?;
-            let edge_types = self.repository.list_edge_types().await?;
-            if let Some(parent) = patch.parent {
-                let part_of = edge_type_ref(&edge_types, "part_of")?;
-                require_kind(
-                    &kinds,
-                    parent,
-                    &part_of.destination_kind_list(),
-                    "part_of parent",
-                )?;
-                if !self.repository.is_anchored(parent).await? {
-                    return Err(ServiceError::UnprocessableEntity(format!(
-                        "part_of parent references node {parent}, which is not attached to a repo via belongs_to"
-                    )));
-                }
-            }
-            if let Some(depends_on) = &patch.depends_on {
-                let edge = edge_type_ref(&edge_types, "depends_on")?;
-                require_kinds_for(
-                    &kinds,
-                    depends_on,
-                    &edge.destination_kind_list(),
-                    "depends_on target",
-                )?;
-            }
-            if let Some(affects) = &patch.affects {
-                let edge = edge_type_ref(&edge_types, "affects")?;
-                require_kinds_for(
-                    &kinds,
-                    affects,
-                    &edge.destination_kind_list(),
-                    "affects target",
-                )?;
-            }
-        }
-        let mut node_patch = NodePatch {
-            name: patch.name.clone(),
-            description: patch.description.clone(),
-            content: patch.content.clone(),
-            tags: patch.tags.clone(),
-            properties: patch.properties.clone(),
-        };
-        if let Some(name) = &node_patch.name {
-            node_patch.name = Some(node_name(name)?);
-        }
-        if let Some(tags) = &node_patch.tags {
-            node_patch.tags = Some(normalize_tags(tags)?);
-        }
-        if let Some(properties) = &node_patch.properties
-            && !properties.is_object()
-        {
-            return Err(ServiceError::UnprocessableEntity(
-                "properties must be a JSON object".to_string(),
-            ));
-        }
-        if let Some(name) = &node_patch.name {
-            self.require_available_name(task_kind, name, task_id)
-                .await?;
-        }
-        let (updated, _) = self
-            .repository
-            .update_task(
-                task_id,
-                &node_patch,
-                patch.parent,
-                patch.depends_on.as_deref(),
-                patch.affects.as_deref(),
-                expected_version,
-            )
-            .await?;
-        Ok(updated)
-    }
-
-    pub async fn create_task(&self, draft: &TaskDraft) -> Result<Node, ServiceError> {
-        let mut normalized = draft.clone();
-        normalized.name = node_name(&normalized.name)?;
-        if let Some(tags) = &draft.tags {
-            normalized.tags = Some(normalize_tags(tags)?);
-        }
-        let draft = &normalized;
-        if draft.id < 0 {
-            return Err(ServiceError::UnprocessableEntity(format!(
-                "task has invalid node id {}",
-                draft.id
-            )));
-        }
-        let task_kind = self.kind_id("task").await?;
-        if draft.parent.is_none() {
-            if draft.id == 0 {
-                return Err(ServiceError::UnprocessableEntity(
-                    "a task requires a parent: provide the goal or task it belongs to".to_string(),
-                ));
-            }
-            let existing = self.get_node(draft.id).await?;
-            if existing.kind_id != task_kind {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "node {} is not a task",
-                    draft.id
-                )));
-            }
-        }
-        self.require_available_name(task_kind, &draft.name, draft.id)
-            .await?;
-        let edge_types = self.repository.list_edge_types().await?;
-        let PlanEdgeTypes {
-            part_of,
-            depends_on,
-            affects,
-        } = plan_edge_types(&edge_types)?;
-
-        let mut referenced = Vec::new();
-        if let Some(parent) = draft.parent {
-            referenced.push(parent);
-        }
-        referenced.extend(draft.depends_on.iter().copied());
-        referenced.extend(draft.affects.iter().copied());
-        let kinds = self.node_kind_names(&referenced).await?;
-        if let Some(parent) = draft.parent {
-            require_kind(
-                &kinds,
-                parent,
-                &part_of.destination_kind_list(),
-                "part_of parent",
-            )?;
-        }
-        require_kinds_for(
-            &kinds,
-            &draft.depends_on,
-            &depends_on.destination_kind_list(),
-            "depends_on target",
-        )?;
-        require_kinds_for(
-            &kinds,
-            &draft.affects,
-            &affects.destination_kind_list(),
-            "affects target",
-        )?;
-        if let Some(parent) = draft.parent
-            && !self.repository.is_anchored(parent).await?
-        {
-            return Err(ServiceError::UnprocessableEntity(format!(
-                "part_of parent references node {parent}, which is not attached to a repo via belongs_to"
-            )));
-        }
-
-        let node = Node {
-            id: draft.id,
-            kind_id: task_kind,
-            name: draft.name.clone(),
-            description: draft.description.clone(),
-            content: draft.content.clone(),
-            version: 0,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let mut edges = Vec::new();
-        if let Some(parent) = draft.parent {
-            edges.push(PendingEdge {
-                source: NodeRef::New(0),
-                destination: NodeRef::Existing(parent),
-                edge_type_id: part_of.id,
-            });
-        }
-        for dependency in &draft.depends_on {
-            edges.push(PendingEdge {
-                source: NodeRef::New(0),
-                destination: NodeRef::Existing(*dependency),
-                edge_type_id: depends_on.id,
-            });
-        }
-        for target in &draft.affects {
-            edges.push(PendingEdge {
-                source: NodeRef::New(0),
-                destination: NodeRef::Existing(*target),
-                edge_type_id: affects.id,
-            });
-        }
-
-        let pending = PendingNode {
-            node,
-            properties: draft.properties.clone(),
-            tags: draft.tags.clone(),
-        };
-        let mut created = self
-            .repository
-            .insert_nodes_with_edges(std::slice::from_ref(&pending), &edges)
-            .await?;
-        created.pop().ok_or_else(|| {
-            ServiceError::InternalError("task creation returned no node".to_string())
-        })
-    }
-
-    pub async fn create_plan(&self, draft: &PlanDraft) -> Result<Plan, ServiceError> {
-        let mut normalized = draft.clone();
-        if let Some(goal) = &mut normalized.goal {
-            goal.name = node_name(&goal.name)?;
-            if let Some(tags) = &goal.tags {
-                goal.tags = Some(normalize_tags(tags)?);
-            }
-        }
-        for task in &mut normalized.tasks {
-            task.name = node_name(&task.name)?;
-            if let Some(tags) = &task.tags {
-                task.tags = Some(normalize_tags(tags)?);
-            }
-        }
-        let draft = &normalized;
-
-        validate_plan_root(draft)?;
-        validate_supplied_ids(draft)?;
-
-        let node_kinds = self.repository.list_node_kinds().await?;
-        let task_kind = kind_id_of(&node_kinds, "task")?;
-        let goal_kind = if draft.goal.is_some() {
-            Some(kind_id_of(&node_kinds, "goal")?)
-        } else {
-            None
-        };
-
-        if self.repository.node_kind_unique_name(task_kind).await? {
-            let mut task_names: HashSet<&str> = HashSet::new();
-            for task in &draft.tasks {
-                if !task_names.insert(task.name.as_str()) {
-                    return Err(ServiceError::UnprocessableEntity(format!(
-                        "two tasks share the name '{}'; node names are unique per kind",
-                        task.name
-                    )));
-                }
-            }
-        }
-        let edge_types = self.repository.list_edge_types().await?;
-        let types = plan_edge_types(&edge_types)?;
-
-        let kinds = self.validate_plan_references(draft, types.affects).await?;
-        let anchor_edge = self.resolve_anchor_edge(draft, &edge_types, &kinds).await?;
-        let (key_index, offset) = build_key_index(draft)?;
-        validate_key_references(draft, &key_index)?;
-        assert_acyclic_parents(&draft.tasks)?;
-        assert_acyclic_dependencies(&draft.tasks)?;
-
-        if let (Some(goal), Some(goal_kind)) = (&draft.goal, goal_kind) {
-            self.require_available_name(goal_kind, &goal.name, goal.id)
-                .await?;
-        }
-        for task in &draft.tasks {
-            self.require_available_name(task_kind, &task.name, task.id)
-                .await?;
-        }
-
-        let nodes = build_plan_nodes(draft, task_kind, goal_kind, offset);
-        let root = match draft.goal_id {
-            Some(goal_id) => NodeRef::Existing(goal_id),
-            None => NodeRef::New(0),
-        };
-        let edges = build_plan_edges(draft, &key_index, root, anchor_edge, &types, offset)?;
-
-        let created = self
-            .repository
-            .insert_nodes_with_edges(&nodes, &edges)
-            .await?;
-        Ok(assemble_plan(draft, created))
-    }
-
-    pub async fn create_change(&self, draft: &ChangeDraft) -> Result<Node, ServiceError> {
-        let commit = node_name(&draft.commit)?;
-        let title = draft.title.trim();
-        if title.is_empty() {
-            return Err(ServiceError::UnprocessableEntity(
-                "title must not be empty".to_string(),
-            ));
-        }
-        let mut tasks: Vec<i64> = Vec::new();
-        for selector in &draft.tasks {
-            let task = self.resolve_node_selector(selector).await?;
-            if !tasks.contains(&task) {
-                tasks.push(task);
-            }
-        }
-        let mut files: Vec<String> = Vec::new();
-        for file in &draft.files {
-            let file = file.trim();
-            if file.is_empty() {
-                return Err(ServiceError::UnprocessableEntity(
-                    "file name must not be empty".to_string(),
-                ));
-            }
-            if !files.iter().any(|existing| existing == file) {
-                files.push(file.to_string());
-            }
-        }
-        if tasks.is_empty() && files.is_empty() {
-            return Err(ServiceError::UnprocessableEntity(
-                "provide at least one task or file for the change".to_string(),
-            ));
-        }
-
-        let change_kind = self.kind_id("change").await?;
-        if let Some(existing) = self
-            .repository
-            .node_id_by_natural_key(change_kind, &commit)
-            .await?
-        {
-            return Err(ServiceError::Conflict(format!(
-                "a change named '{commit}' already exists with id {existing}"
-            )));
-        }
-
-        let kinds = self.node_kind_names(&tasks).await?;
-        for task in &tasks {
-            let kind = kinds.get(task).ok_or(ServiceError::EntityNotFound)?;
-            if kind != "task" {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "node {task} is not a task"
-                )));
-            }
-        }
-
-        let file_kind = self.kind_id("file").await?;
-        let mut file_ids = Vec::new();
-        for file in &files {
-            let id = self
-                .repository
-                .node_id_by_natural_key(file_kind, file)
-                .await?
-                .ok_or_else(|| {
-                    ServiceError::UnprocessableEntity(format!("file '{file}' is not in the graph"))
-                })?;
-            file_ids.push(id);
-        }
-
-        let edge_types = self.repository.list_edge_types().await?;
-        let implements = edge_type_ref(&edge_types, "implements")?;
-        let modifies = edge_type_ref(&edge_types, "modifies")?;
-
-        let tags = match &draft.tags {
-            Some(tags) => Some(normalize_tags(tags)?),
-            None => None,
-        };
-        let node = Node {
-            id: 0,
-            kind_id: change_kind,
-            name: commit,
-            description: title.to_string(),
-            content: draft.summary.clone(),
-            version: 0,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let pending = PendingNode {
-            node,
-            properties: draft.properties.clone(),
-            tags,
-        };
-        let mut edges = Vec::new();
-        for task in &tasks {
-            edges.push(PendingEdge {
-                source: NodeRef::New(0),
-                destination: NodeRef::Existing(*task),
-                edge_type_id: implements.id,
-            });
-        }
-        for id in file_ids {
-            edges.push(PendingEdge {
-                source: NodeRef::New(0),
-                destination: NodeRef::Existing(id),
-                edge_type_id: modifies.id,
-            });
-        }
-        let mut created = self
-            .repository
-            .insert_nodes_with_edges(std::slice::from_ref(&pending), &edges)
-            .await?;
-        created.pop().ok_or_else(|| {
-            ServiceError::InternalError("change creation returned no node".to_string())
-        })
-    }
-
-    async fn validate_plan_references(
-        &self,
-        draft: &PlanDraft,
-        affects: &EdgeType,
-    ) -> Result<HashMap<i64, String>, ServiceError> {
-        let mut referenced = Vec::new();
-        if let Some(goal_id) = draft.goal_id {
-            referenced.push(goal_id);
-        }
-        if let Some(anchor) = &draft.anchor {
-            referenced.push(anchor.node_id);
-        }
-        for task in &draft.tasks {
-            referenced.extend(task.affects.iter().copied());
-        }
-        let kinds = self.node_kind_names(&referenced).await?;
-        if let Some(goal_id) = draft.goal_id {
-            require_kind(&kinds, goal_id, &["goal"], "goal_id")?;
-            if draft.anchor.is_none() && !self.repository.is_anchored(goal_id).await? {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "goal_id references node {goal_id}, which is not attached to a repo; provide anchor"
-                )));
-            }
-        }
-        let allowed = affects.destination_kind_list();
-        for task in &draft.tasks {
-            require_kinds_for(
-                &kinds,
-                &task.affects,
-                &allowed,
-                &format!("plan task '{}' affects", task.key),
-            )?;
-        }
-        Ok(kinds)
-    }
-
-    async fn resolve_anchor_edge(
-        &self,
-        draft: &PlanDraft,
-        edge_types: &[EdgeType],
-        kinds: &HashMap<i64, String>,
-    ) -> Result<Option<(i64, i64)>, ServiceError> {
-        let Some(anchor) = &draft.anchor else {
-            return Ok(None);
-        };
-        let edge_type = edge_type_ref(edge_types, &anchor.edge_type)?;
-        let source_kinds = edge_type.source_kind_list();
-        if !source_kinds.is_empty() && !source_kinds.contains(&"goal") {
-            return Err(ServiceError::UnprocessableEntity(format!(
-                "edge type '{}' does not accept a goal source",
-                edge_type.name
-            )));
-        }
-        require_kind(
-            kinds,
-            anchor.node_id,
-            &edge_type.destination_kind_list(),
-            &format!("plan anchor edge '{}' destination", edge_type.name),
-        )?;
-        if let Some(goal_id) = draft.goal_id {
-            self.require_single_outgoing(goal_id, anchor.node_id, edge_type)
-                .await?;
-        }
-        Ok(Some((edge_type.id, anchor.node_id)))
-    }
-
     async fn node_kind_names(&self, ids: &[i64]) -> Result<HashMap<i64, String>, ServiceError> {
         let mut unique = Vec::new();
         let mut seen = HashSet::new();
@@ -1104,6 +673,10 @@ impl GraphService {
         }
         let rows = self.repository.node_kinds_for_ids(&unique).await?;
         Ok(rows.into_iter().collect())
+    }
+
+    async fn kind_id(&self, name: &str) -> Result<i64, ServiceError> {
+        kind_id_of(&self.repository.list_node_kinds().await?, name)
     }
 
     async fn require_available_name(
@@ -1127,10 +700,6 @@ impl GraphService {
             )));
         }
         Ok(())
-    }
-
-    async fn kind_id(&self, name: &str) -> Result<i64, ServiceError> {
-        kind_id_of(&self.repository.list_node_kinds().await?, name)
     }
 
     pub async fn search(
@@ -1463,10 +1032,10 @@ impl GraphService {
             }
         }
         if let Some(condition) = &request.has_edge {
-            self.validate_edge_type_name(&condition.edge_type).await?;
+            self.validate_edge_condition(condition, 0).await?;
         }
         if let Some(condition) = &request.not_has_edge {
-            self.validate_edge_type_name(&condition.edge_type).await?;
+            self.validate_edge_condition(condition, 0).await?;
         }
         let fields = query_fields(&request.fields, &NODE_QUERY_FIELDS, &["id", "kind", "name"])?;
         let order = query_order(&request.order, &NODE_ORDER_FIELDS, "id")?;
@@ -1477,12 +1046,35 @@ impl GraphService {
         if let Some(since) = &effective.since {
             effective.since = Some(since.trim().to_string());
         }
+        if effective.expand.len() > MAX_EXPAND_GROUPS {
+            return Err(ServiceError::UnprocessableEntity(format!(
+                "at most {MAX_EXPAND_GROUPS} expand groups are allowed"
+            )));
+        }
+        for group in &effective.expand {
+            match (&group.edge_type, group.resolves) {
+                (Some(name), false) => self.validate_edge_type_name(name).await?,
+                (None, true) => {}
+                (Some(_), true) => {
+                    return Err(ServiceError::UnprocessableEntity(
+                        "an expand group takes edge_type or resolves, not both".to_string(),
+                    ));
+                }
+                (None, false) => {
+                    return Err(ServiceError::UnprocessableEntity(
+                        "an expand group needs edge_type or resolves:true".to_string(),
+                    ));
+                }
+            }
+        }
         let (snapshot, total) = self
             .repository
             .query_nodes(&effective, limit, offset)
             .await?;
         let mut items = Vec::with_capacity(snapshot.rows.len());
+        let mut item_ids = Vec::with_capacity(snapshot.rows.len());
         for row in snapshot.rows {
+            item_ids.push(row.id);
             let mut value = serde_json::Map::new();
             for field in &fields {
                 let field_value = match field.as_str() {
@@ -1511,6 +1103,39 @@ impl GraphService {
             }
             items.push(serde_json::Value::Object(value));
         }
+        if !effective.expand.is_empty() {
+            let mut by_node: HashMap<i64, Vec<serde_json::Value>> = HashMap::new();
+            for edge in snapshot.expanded {
+                by_node
+                    .entry(edge.node_id)
+                    .or_default()
+                    .push(serde_json::json!({
+                        "direction": match edge.direction {
+                            RelationDirection::Outgoing => "outgoing",
+                            RelationDirection::Ingoing => "incoming",
+                        },
+                        "edge_type": edge.edge_type,
+                        "edge_properties": edge.edge_properties,
+                        "node": {
+                            "id": edge.other_id,
+                            "kind": edge.other_kind,
+                            "name": edge.other_name,
+                        },
+                    }));
+            }
+            let mut dropped = snapshot.dropped;
+            for (item, id) in items.iter_mut().zip(item_ids.iter()) {
+                if let serde_json::Value::Object(map) = item {
+                    map.insert(
+                        "edges".to_string(),
+                        serde_json::Value::Array(by_node.remove(id).unwrap_or_default()),
+                    );
+                    if let Some(count) = dropped.remove(id) {
+                        map.insert("edges_dropped".to_string(), serde_json::json!(count));
+                    }
+                }
+            }
+        }
         Ok(QueryPage {
             items,
             total,
@@ -1525,6 +1150,11 @@ impl GraphService {
         limit: i64,
         offset: i64,
     ) -> Result<QueryPage, ServiceError> {
+        if !request.expand.is_empty() {
+            return Err(ServiceError::UnprocessableEntity(
+                "expand requires select=nodes".to_string(),
+            ));
+        }
         if request.kind.is_some()
             || request.name.is_some()
             || request.name_contains.is_some()
@@ -1584,6 +1214,41 @@ impl GraphService {
         })
     }
 
+    async fn validate_edge_condition(
+        &self,
+        condition: &EdgeCondition,
+        depth: usize,
+    ) -> Result<(), ServiceError> {
+        match (&condition.edge_type, condition.resolves) {
+            (Some(name), false) => self.validate_edge_type_name(name).await?,
+            (None, true) => {}
+            (Some(_), true) => {
+                return Err(ServiceError::UnprocessableEntity(
+                    "an edge condition takes edge_type or resolves, not both".to_string(),
+                ));
+            }
+            (None, false) => {
+                return Err(ServiceError::UnprocessableEntity(
+                    "an edge condition needs edge_type or resolves:true".to_string(),
+                ));
+            }
+        }
+        if condition.negate && depth == 0 {
+            return Err(ServiceError::UnprocessableEntity(
+                "negate is only valid inside `and`; use not_has_edge at the top level".to_string(),
+            ));
+        }
+        if let Some(nested) = &condition.and {
+            if depth >= 1 {
+                return Err(ServiceError::UnprocessableEntity(
+                    "`and` nests one level deep".to_string(),
+                ));
+            }
+            Box::pin(self.validate_edge_condition(nested, depth + 1)).await?;
+        }
+        Ok(())
+    }
+
     async fn validate_edge_type_name(&self, name: &str) -> Result<(), ServiceError> {
         let exists = self
             .repository
@@ -1597,133 +1262,6 @@ impl GraphService {
             )));
         }
         Ok(())
-    }
-
-    pub async fn work_report(
-        &self,
-        filter: &WorkFilter,
-        only_ready: bool,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<WorkPage, ServiceError> {
-        self.validate_work_filter(filter).await?;
-        let (limit, offset) = self.work_page(limit, offset);
-        let snapshot = self
-            .repository
-            .work_snapshot(filter, only_ready, false, limit, offset)
-            .await?;
-        Ok(assemble_work_page(snapshot))
-    }
-
-    pub async fn goal_tree(
-        &self,
-        goal_id: i64,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<(Node, WorkPage), ServiceError> {
-        let goal = self.get_node(goal_id).await?;
-        let goal_kind = self.kind_id("goal").await?;
-        if goal.kind_id != goal_kind {
-            return Err(ServiceError::UnprocessableEntity(format!(
-                "node {goal_id} is not a goal"
-            )));
-        }
-        let (limit, offset) = self.work_page(limit, offset);
-        let snapshot = self
-            .repository
-            .work_snapshot(
-                &WorkFilter {
-                    goal: Some(goal_id),
-                    repo: None,
-                },
-                false,
-                true,
-                limit,
-                offset,
-            )
-            .await?;
-        Ok((goal, assemble_work_page(snapshot)))
-    }
-
-    fn work_page(&self, limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
-        (
-            limit
-                .unwrap_or(self.paging.default_limit)
-                .clamp(1, self.paging.max_limit),
-            offset.unwrap_or(0).max(0),
-        )
-    }
-
-    async fn validate_work_filter(&self, filter: &WorkFilter) -> Result<(), ServiceError> {
-        if let Some(goal) = filter.goal {
-            let node = self.get_node(goal).await?;
-            let goal_kind = self.kind_id("goal").await?;
-            if node.kind_id != goal_kind {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "node {goal} is not a goal"
-                )));
-            }
-        }
-        if let Some(repo) = filter.repo {
-            let node = self.get_node(repo).await?;
-            let repo_kind = self.kind_id("repo").await?;
-            if node.kind_id != repo_kind {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "node {repo} is not a repo"
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-fn assemble_work_page(snapshot: WorkSnapshot) -> WorkPage {
-    let mut deps_by_task: HashMap<i64, Vec<WorkDependency>> = HashMap::new();
-    for dependency in snapshot.dependencies {
-        deps_by_task
-            .entry(dependency.task_id)
-            .or_default()
-            .push(WorkDependency {
-                id: dependency.dependency_id,
-                name: dependency.dependency_name,
-                done: dependency.done,
-            });
-    }
-    let mut impls_by_task: HashMap<i64, Vec<WorkRef>> = HashMap::new();
-    for implementation in snapshot.implementations {
-        impls_by_task
-            .entry(implementation.task_id)
-            .or_default()
-            .push(WorkRef {
-                id: implementation.change_id,
-                name: implementation.change_name,
-            });
-    }
-    let mut items = Vec::with_capacity(snapshot.rows.len());
-    for row in snapshot.rows {
-        let status = if row.done {
-            WorkStatus::Done
-        } else if row.blocked {
-            WorkStatus::Blocked
-        } else {
-            WorkStatus::Pending
-        };
-        items.push(WorkTask {
-            id: row.id,
-            name: row.name,
-            status,
-            updated_at: row.updated_at,
-            goal_id: row.goal_id,
-            goal_name: row.goal_name,
-            depends_on: deps_by_task.remove(&row.id).unwrap_or_default(),
-            implemented_by: impls_by_task.remove(&row.id).unwrap_or_default(),
-        });
-    }
-    WorkPage {
-        items,
-        total: snapshot.total,
-        limit: snapshot.limit,
-        offset: snapshot.offset,
     }
 }
 
@@ -1868,224 +1406,6 @@ fn query_order(
     Ok(entries)
 }
 
-fn edge_type_ref<'a>(edge_types: &'a [EdgeType], name: &str) -> Result<&'a EdgeType, ServiceError> {
-    edge_types
-        .iter()
-        .find(|edge_type| edge_type.name == name)
-        .ok_or_else(|| {
-            ServiceError::UnprocessableEntity(format!("edge type '{name}' is not defined"))
-        })
-}
-
-fn validate_plan_root(draft: &PlanDraft) -> Result<(), ServiceError> {
-    match (&draft.goal, draft.goal_id) {
-        (Some(_), Some(_)) => {
-            return Err(ServiceError::UnprocessableEntity(
-                "provide either goal or goal_id, not both".to_string(),
-            ));
-        }
-        (None, None) => {
-            return Err(ServiceError::UnprocessableEntity(
-                "a plan requires a root: provide goal or goal_id".to_string(),
-            ));
-        }
-        _ => {}
-    }
-    if draft.goal.is_some() && draft.anchor.is_none() {
-        return Err(ServiceError::UnprocessableEntity(
-            "a plan requires an anchor: provide anchor to attach the goal to a repo".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_supplied_ids(draft: &PlanDraft) -> Result<(), ServiceError> {
-    let mut supplied_ids: HashSet<i64> = HashSet::new();
-    if let Some(goal) = &draft.goal {
-        validate_supplied_id(goal.id, "plan goal", &mut supplied_ids)?;
-    }
-    for task in &draft.tasks {
-        validate_supplied_id(
-            task.id,
-            &format!("plan task '{}'", task.key),
-            &mut supplied_ids,
-        )?;
-    }
-    Ok(())
-}
-
-fn build_key_index(draft: &PlanDraft) -> Result<(HashMap<&str, usize>, usize), ServiceError> {
-    let offset = if draft.goal.is_some() { 1 } else { 0 };
-    let mut key_index: HashMap<&str, usize> = HashMap::new();
-    for (position, task) in draft.tasks.iter().enumerate() {
-        if task.key.trim().is_empty() {
-            return Err(ServiceError::UnprocessableEntity(
-                "every plan task needs a non-empty key".to_string(),
-            ));
-        }
-        if key_index
-            .insert(task.key.as_str(), offset + position)
-            .is_some()
-        {
-            return Err(ServiceError::UnprocessableEntity(format!(
-                "duplicate plan task key '{}'",
-                task.key
-            )));
-        }
-    }
-    Ok((key_index, offset))
-}
-
-fn validate_key_references(
-    draft: &PlanDraft,
-    key_index: &HashMap<&str, usize>,
-) -> Result<(), ServiceError> {
-    for task in &draft.tasks {
-        if let Some(parent) = &task.parent {
-            if parent == &task.key {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "plan task '{}' cannot be its own parent",
-                    task.key
-                )));
-            }
-            if !key_index.contains_key(parent.as_str()) {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "plan task '{}' references unknown parent '{}'",
-                    task.key, parent
-                )));
-            }
-        }
-        for dependency in &task.depends_on {
-            if dependency == &task.key {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "plan task '{}' cannot depend on itself",
-                    task.key
-                )));
-            }
-            if !key_index.contains_key(dependency.as_str()) {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "plan task '{}' references unknown dependency '{}'",
-                    task.key, dependency
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn build_plan_nodes(
-    draft: &PlanDraft,
-    task_kind: i64,
-    goal_kind: Option<i64>,
-    offset: usize,
-) -> Vec<PendingNode> {
-    let mut nodes = Vec::with_capacity(offset + draft.tasks.len());
-    if let (Some(goal), Some(goal_kind)) = (&draft.goal, goal_kind) {
-        nodes.push(PendingNode {
-            node: Node {
-                id: goal.id,
-                kind_id: goal_kind,
-                name: goal.name.clone(),
-                description: goal.description.clone(),
-                content: goal.content.clone(),
-                version: 0,
-                created_at: String::new(),
-                updated_at: String::new(),
-            },
-            properties: goal.properties.clone(),
-            tags: goal.tags.clone(),
-        });
-    }
-    for task in &draft.tasks {
-        nodes.push(PendingNode {
-            node: Node {
-                id: task.id,
-                kind_id: task_kind,
-                name: task.name.clone(),
-                description: task.description.clone(),
-                content: task.content.clone(),
-                version: 0,
-                created_at: String::new(),
-                updated_at: String::new(),
-            },
-            properties: task.properties.clone(),
-            tags: task.tags.clone(),
-        });
-    }
-    nodes
-}
-
-fn build_plan_edges<'a>(
-    draft: &'a PlanDraft,
-    key_index: &HashMap<&'a str, usize>,
-    root: NodeRef,
-    anchor_edge: Option<(i64, i64)>,
-    types: &PlanEdgeTypes<'_>,
-    offset: usize,
-) -> Result<Vec<PendingEdge>, ServiceError> {
-    let mut edges = Vec::new();
-    if let Some((edge_type_id, node_id)) = anchor_edge {
-        edges.push(PendingEdge {
-            source: root,
-            destination: NodeRef::Existing(node_id),
-            edge_type_id,
-        });
-    }
-    for (position, task) in draft.tasks.iter().enumerate() {
-        let task_ref = NodeRef::New(offset + position);
-        let parent = match &task.parent {
-            Some(parent) => NodeRef::New(*key_index.get(parent.as_str()).ok_or_else(|| {
-                ServiceError::UnprocessableEntity(format!(
-                    "plan task '{}' references unknown parent '{}'",
-                    task.key, parent
-                ))
-            })?),
-            None => root,
-        };
-        edges.push(PendingEdge {
-            source: task_ref,
-            destination: parent,
-            edge_type_id: types.part_of.id,
-        });
-        for dependency in &task.depends_on {
-            let position = *key_index.get(dependency.as_str()).ok_or_else(|| {
-                ServiceError::UnprocessableEntity(format!(
-                    "plan task '{}' references unknown dependency '{}'",
-                    task.key, dependency
-                ))
-            })?;
-            edges.push(PendingEdge {
-                source: task_ref,
-                destination: NodeRef::New(position),
-                edge_type_id: types.depends_on.id,
-            });
-        }
-        for target in &task.affects {
-            edges.push(PendingEdge {
-                source: task_ref,
-                destination: NodeRef::Existing(*target),
-                edge_type_id: types.affects.id,
-            });
-        }
-    }
-    Ok(edges)
-}
-
-fn assemble_plan(draft: &PlanDraft, created: Vec<Node>) -> Plan {
-    let mut created = created.into_iter();
-    let goal = draft.goal.as_ref().and_then(|_| created.next());
-    let tasks = draft
-        .tasks
-        .iter()
-        .zip(created)
-        .map(|(draft_task, node)| PlanTask {
-            key: draft_task.key.clone(),
-            node,
-        })
-        .collect();
-    Plan { goal, tasks }
-}
-
 fn kind_id_of(kinds: &[NodeKind], name: &str) -> Result<i64, ServiceError> {
     kinds
         .iter()
@@ -2094,32 +1414,6 @@ fn kind_id_of(kinds: &[NodeKind], name: &str) -> Result<i64, ServiceError> {
         .ok_or_else(|| {
             ServiceError::UnprocessableEntity(format!("node kind '{name}' is not defined"))
         })
-}
-
-struct PlanEdgeTypes<'a> {
-    part_of: &'a EdgeType,
-    depends_on: &'a EdgeType,
-    affects: &'a EdgeType,
-}
-
-fn plan_edge_types(edge_types: &[EdgeType]) -> Result<PlanEdgeTypes<'_>, ServiceError> {
-    Ok(PlanEdgeTypes {
-        part_of: edge_type_ref(edge_types, "part_of")?,
-        depends_on: edge_type_ref(edge_types, "depends_on")?,
-        affects: edge_type_ref(edge_types, "affects")?,
-    })
-}
-
-fn require_kinds_for(
-    kinds: &HashMap<i64, String>,
-    ids: &[i64],
-    allowed: &[&str],
-    context: &str,
-) -> Result<(), ServiceError> {
-    for id in ids {
-        require_kind(kinds, *id, allowed, context)?;
-    }
-    Ok(())
 }
 
 fn require_kind(
@@ -2139,96 +1433,6 @@ fn require_kind(
             allowed.join(" or ")
         ))),
     }
-}
-
-fn validate_supplied_id(
-    id: i64,
-    context: &str,
-    supplied: &mut HashSet<i64>,
-) -> Result<(), ServiceError> {
-    if id < 0 {
-        return Err(ServiceError::UnprocessableEntity(format!(
-            "{context} has invalid node id {id}"
-        )));
-    }
-    if id != 0 && !supplied.insert(id) {
-        return Err(ServiceError::UnprocessableEntity(format!(
-            "{context} reuses node id {id} within the plan"
-        )));
-    }
-    Ok(())
-}
-
-fn assert_acyclic_parents(tasks: &[PlanTaskDraft]) -> Result<(), ServiceError> {
-    let parents: HashMap<&str, &str> = tasks
-        .iter()
-        .filter_map(|task| {
-            task.parent
-                .as_deref()
-                .map(|parent| (task.key.as_str(), parent))
-        })
-        .collect();
-    let mut done: HashSet<&str> = HashSet::new();
-    let mut visiting: HashSet<&str> = HashSet::new();
-    for task in tasks {
-        let mut current = task.key.as_str();
-        while !done.contains(current) {
-            if !visiting.insert(current) {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "plan part_of relationships contain a cycle at '{}'",
-                    task.key
-                )));
-            }
-            match parents.get(current) {
-                Some(parent) => current = parent,
-                None => break,
-            }
-        }
-        done.extend(visiting.drain());
-    }
-    Ok(())
-}
-
-fn assert_acyclic_dependencies(tasks: &[PlanTaskDraft]) -> Result<(), ServiceError> {
-    let dependencies: HashMap<&str, Vec<&str>> = tasks
-        .iter()
-        .map(|task| {
-            (
-                task.key.as_str(),
-                task.depends_on.iter().map(String::as_str).collect(),
-            )
-        })
-        .collect();
-    let mut done = HashSet::new();
-    for task in tasks {
-        let mut visiting = HashSet::new();
-        visit_dependencies(task.key.as_str(), &dependencies, &mut visiting, &mut done)?;
-    }
-    Ok(())
-}
-
-fn visit_dependencies<'a>(
-    key: &'a str,
-    dependencies: &HashMap<&'a str, Vec<&'a str>>,
-    visiting: &mut HashSet<&'a str>,
-    done: &mut HashSet<&'a str>,
-) -> Result<(), ServiceError> {
-    if done.contains(key) {
-        return Ok(());
-    }
-    if !visiting.insert(key) {
-        return Err(ServiceError::UnprocessableEntity(format!(
-            "plan depends_on relationships contain a cycle at '{key}'"
-        )));
-    }
-    if let Some(children) = dependencies.get(key) {
-        for child in children {
-            visit_dependencies(child, dependencies, visiting, done)?;
-        }
-    }
-    visiting.remove(key);
-    done.insert(key);
-    Ok(())
 }
 
 const MAX_TAG_LENGTH: usize = 128;
@@ -2454,10 +1658,10 @@ mod tests {
     use crate::{
         database::{create_sqlite_pool, migrate},
         model::{
-            EdgeCondition, ImportConflict, ImportRef, PlanAnchorDraft, PlanGoalDraft,
-            QueryDirection, RelationDirection, SearchScope,
+            EdgeCondition, ExpandEdge, ImportConflict, ImportRef, QueryDirection,
+            RelationDirection, SearchScope,
         },
-        repository::graph::SqliteGraphRepository,
+        repository::graph::{MAX_EXPANDED_EDGES_PER_ROW, SqliteGraphRepository},
     };
     use sqlx::SqlitePool;
 
@@ -2772,528 +1976,11 @@ mod tests {
             .id
     }
 
-    fn plan_task(key: &str, parent: Option<&str>, depends_on: &[&str]) -> PlanTaskDraft {
-        PlanTaskDraft {
-            id: 0,
-            key: key.to_string(),
-            name: key.to_string(),
-            description: String::new(),
-            content: String::new(),
-            parent: parent.map(str::to_string),
-            depends_on: depends_on.iter().map(|value| value.to_string()).collect(),
-            affects: vec![],
-            properties: None,
-            tags: None,
-        }
-    }
-
-    fn plan_draft(repo: i64, tasks: Vec<PlanTaskDraft>) -> PlanDraft {
-        PlanDraft {
-            goal: Some(PlanGoalDraft {
-                id: 0,
-                name: "ship feature".to_string(),
-                description: String::new(),
-                content: String::new(),
-                properties: None,
-                tags: None,
-            }),
-            goal_id: None,
-            anchor: Some(PlanAnchorDraft {
-                node_id: repo,
-                edge_type: "belongs_to".to_string(),
-            }),
-            tasks,
-        }
-    }
-
     fn rejection(error: ServiceError) -> String {
         match error {
             ServiceError::UnprocessableEntity(message) => message,
             other => panic!("expected an unprocessable entity, got {other:?}"),
         }
-    }
-
-    async fn seeded_repo(service: &GraphService) -> i64 {
-        let repo_kind = seeded_kind(service, "repo").await;
-        service
-            .upsert_node(&node(repo_kind, "acme/widget", ""))
-            .await
-            .unwrap()
-            .id
-    }
-
-    async fn anchored_goal(service: &GraphService, repo: i64) -> i64 {
-        let goal_kind = seeded_kind(service, "goal").await;
-        let belongs_to = seeded_edge_type(service, "belongs_to").await;
-        let goal = service
-            .upsert_node(&node(goal_kind, "ship widget", ""))
-            .await
-            .unwrap();
-        service
-            .add_edge(&Edge {
-                source: goal.id,
-                destination: repo,
-                edge_type_id: belongs_to,
-                created_at: String::new(),
-            })
-            .await
-            .unwrap();
-        goal.id
-    }
-
-    fn new_task(name: &str) -> TaskDraft {
-        TaskDraft {
-            id: 0,
-            name: name.to_string(),
-            description: String::new(),
-            content: String::new(),
-            parent: None,
-            depends_on: vec![],
-            affects: vec![],
-            properties: None,
-            tags: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn creates_task_with_wiring() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let task_kind = seeded_kind(&service, "task").await;
-        let file_kind = seeded_kind(&service, "file").await;
-        let part_of = seeded_edge_type(&service, "part_of").await;
-        let depends_on = seeded_edge_type(&service, "depends_on").await;
-        let affects = seeded_edge_type(&service, "affects").await;
-
-        let prerequisite = service
-            .upsert_node(&node(task_kind, "prepare", ""))
-            .await
-            .unwrap();
-        let target = service
-            .upsert_node(&node(file_kind, "src/lib.rs", ""))
-            .await
-            .unwrap();
-
-        let mut draft = new_task("implement");
-        draft.description = "write the code".to_string();
-        draft.parent = Some(goal);
-        draft.depends_on = vec![prerequisite.id];
-        draft.affects = vec![target.id];
-        let created = service.create_task(&draft).await.unwrap();
-
-        assert_eq!(created.kind_id, task_kind);
-        let neighbors = service
-            .neighbors(created.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
-        let wired: HashSet<(i64, i64)> = neighbors
-            .iter()
-            .map(|neighbor| (neighbor.edge.edge_type_id, neighbor.node.id))
-            .collect();
-        assert_eq!(
-            wired,
-            HashSet::from([
-                (part_of, goal),
-                (depends_on, prerequisite.id),
-                (affects, target.id),
-            ])
-        );
-    }
-
-    #[tokio::test]
-    async fn creates_plan_tree_with_dependencies() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let file_kind = seeded_kind(&service, "file").await;
-        let target = service
-            .upsert_node(&node(file_kind, "src/lib.rs", ""))
-            .await
-            .unwrap();
-
-        let mut build = plan_task("build", Some("design"), &["design"]);
-        build.affects = vec![target.id];
-        let plan = service
-            .create_plan(&plan_draft(
-                repo,
-                vec![plan_task("design", None, &[]), build],
-            ))
-            .await
-            .unwrap();
-
-        let goal = plan.goal.as_ref().expect("goal created");
-        assert_eq!(plan.tasks.len(), 2);
-        assert_eq!(plan.tasks[0].key, "design");
-        assert_eq!(plan.tasks[1].key, "build");
-
-        let design_neighbors = service
-            .neighbors(plan.tasks[0].node.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
-        assert_eq!(design_neighbors.len(), 1);
-        assert_eq!(design_neighbors[0].node.id, goal.id);
-
-        let build_neighbors = service
-            .neighbors(plan.tasks[1].node.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
-        let destinations: HashSet<i64> = build_neighbors
-            .iter()
-            .map(|neighbor| neighbor.node.id)
-            .collect();
-        assert_eq!(
-            destinations,
-            HashSet::from([plan.tasks[0].node.id, target.id])
-        );
-    }
-
-    #[tokio::test]
-    async fn attaches_plan_to_existing_goal() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-
-        let plan = service
-            .create_plan(&PlanDraft {
-                goal: None,
-                goal_id: Some(goal),
-                anchor: None,
-                tasks: vec![plan_task("t", None, &[])],
-            })
-            .await
-            .unwrap();
-
-        assert!(plan.goal.is_none());
-        let neighbors = service
-            .neighbors(plan.tasks[0].node.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
-        assert_eq!(neighbors.len(), 1);
-        assert_eq!(neighbors[0].node.id, goal);
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_plans_without_writing() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-
-        let duplicate = plan_draft(
-            repo,
-            vec![plan_task("a", None, &[]), plan_task("a", None, &[])],
-        );
-        assert!(matches!(
-            service.create_plan(&duplicate).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let unknown_parent = plan_draft(repo, vec![plan_task("a", Some("missing"), &[])]);
-        assert!(matches!(
-            service.create_plan(&unknown_parent).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let unknown_dependency = plan_draft(repo, vec![plan_task("a", None, &["missing"])]);
-        assert!(matches!(
-            service.create_plan(&unknown_dependency).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let self_dependency = plan_draft(repo, vec![plan_task("a", None, &["a"])]);
-        assert!(matches!(
-            service.create_plan(&self_dependency).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let parent_cycle = plan_draft(
-            repo,
-            vec![
-                plan_task("a", Some("b"), &[]),
-                plan_task("b", Some("a"), &[]),
-            ],
-        );
-        assert!(matches!(
-            service.create_plan(&parent_cycle).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let dependency_cycle = plan_draft(
-            repo,
-            vec![plan_task("a", None, &["b"]), plan_task("b", None, &["a"])],
-        );
-        assert!(matches!(
-            service.create_plan(&dependency_cycle).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let mut both_roots = plan_draft(repo, vec![]);
-        both_roots.goal_id = Some(repo);
-        assert!(matches!(
-            service.create_plan(&both_roots).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let no_root = PlanDraft {
-            goal: None,
-            goal_id: None,
-            anchor: None,
-            tasks: vec![],
-        };
-        assert!(matches!(
-            service.create_plan(&no_root).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        assert_eq!(
-            service
-                .list_nodes(&NodeFilter::default())
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_plan_with_unknown_affects_target() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let mut broken = plan_task("t", None, &[]);
-        broken.affects = vec![9999];
-        let draft = plan_draft(repo, vec![broken]);
-
-        assert!(matches!(
-            service.create_plan(&draft).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-        assert_eq!(
-            service
-                .list_nodes(&NodeFilter::default())
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_self_referencing_task_id_and_rolls_back() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let mut seed = new_task("existing");
-        seed.parent = Some(goal);
-        let existing = service.create_task(&seed).await.unwrap();
-
-        let mut draft = new_task("self");
-        draft.id = existing.id;
-        draft.parent = Some(existing.id);
-
-        assert!(matches!(
-            service.create_task(&draft).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-        assert_eq!(
-            service.get_node(existing.id).await.unwrap().name,
-            "existing"
-        );
-        let neighbors = service
-            .neighbors(existing.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
-        assert_eq!(neighbors.len(), 1);
-        assert_eq!(neighbors[0].node.id, goal);
-        assert_eq!(
-            service
-                .list_nodes(&NodeFilter::default())
-                .await
-                .unwrap()
-                .len(),
-            3
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_task_wiring_to_wrong_kinds() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let file_kind = seeded_kind(&service, "file").await;
-        let goal_kind = seeded_kind(&service, "goal").await;
-        let file = service
-            .upsert_node(&node(file_kind, "src/lib.rs", ""))
-            .await
-            .unwrap();
-        let other_goal = service
-            .upsert_node(&node(goal_kind, "other", ""))
-            .await
-            .unwrap();
-
-        let mut parent = new_task("a");
-        parent.parent = Some(file.id);
-        assert!(matches!(
-            service.create_task(&parent).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let mut dependency = new_task("b");
-        dependency.parent = Some(goal);
-        dependency.depends_on = vec![file.id];
-        assert!(matches!(
-            service.create_task(&dependency).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let mut affects = new_task("c");
-        affects.parent = Some(goal);
-        affects.affects = vec![other_goal.id];
-        assert!(matches!(
-            service.create_task(&affects).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn rejects_plan_targets_of_wrong_kind() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let task_kind = seeded_kind(&service, "task").await;
-        let file_kind = seeded_kind(&service, "file").await;
-        let existing_task = service
-            .upsert_node(&node(task_kind, "existing", ""))
-            .await
-            .unwrap();
-        let file = service
-            .upsert_node(&node(file_kind, "src/lib.rs", ""))
-            .await
-            .unwrap();
-
-        let mut affects = plan_task("a", None, &[]);
-        affects.affects = vec![existing_task.id];
-        assert!(matches!(
-            service.create_plan(&plan_draft(repo, vec![affects])).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let draft = PlanDraft {
-            goal: None,
-            goal_id: Some(file.id),
-            anchor: None,
-            tasks: vec![plan_task("a", None, &[])],
-        };
-        assert!(matches!(
-            service.create_plan(&draft).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn upserts_task_with_supplied_id() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let mut first = new_task("implement");
-        first.id = 100;
-        first.parent = Some(goal);
-        service.create_task(&first).await.unwrap();
-
-        let mut second = new_task("implement");
-        second.id = 100;
-        second.parent = Some(goal);
-        second.description = "changed".to_string();
-        service.create_task(&second).await.unwrap();
-
-        let nodes = service.list_nodes(&NodeFilter::default()).await.unwrap();
-        assert_eq!(nodes.len(), 3);
-        let created = nodes
-            .iter()
-            .find(|node| node.id == 100)
-            .expect("upserted task");
-        assert_eq!(created.description, "changed");
-    }
-
-    #[tokio::test]
-    async fn upserts_plan_with_supplied_ids() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let mut task = plan_task("a", None, &[]);
-        task.id = 101;
-        let draft = PlanDraft {
-            goal: Some(PlanGoalDraft {
-                id: 100,
-                name: "ship".to_string(),
-                description: String::new(),
-                content: String::new(),
-                properties: None,
-                tags: None,
-            }),
-            goal_id: None,
-            anchor: Some(PlanAnchorDraft {
-                node_id: repo,
-                edge_type: "belongs_to".to_string(),
-            }),
-            tasks: vec![task],
-        };
-
-        service.create_plan(&draft).await.unwrap();
-        service.create_plan(&draft).await.unwrap();
-
-        assert_eq!(
-            service
-                .list_nodes(&NodeFilter::default())
-                .await
-                .unwrap()
-                .len(),
-            3
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_supplied_ids() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-
-        let mut negative = new_task("a");
-        negative.id = -1;
-        assert!(matches!(
-            service.create_task(&negative).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let mut first = plan_task("a", None, &[]);
-        first.id = 100;
-        let mut second = plan_task("b", None, &[]);
-        second.id = 100;
-        assert!(matches!(
-            service
-                .create_plan(&plan_draft(repo, vec![first, second]))
-                .await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-        assert_eq!(
-            service
-                .list_nodes(&NodeFilter::default())
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn checks_large_part_of_chains_in_linear_time() {
-        let tasks: Vec<PlanTaskDraft> = (0..20_000)
-            .map(|index| {
-                let mut task = plan_task(&format!("k{index}"), None, &[]);
-                if index > 0 {
-                    task.parent = Some(format!("k{}", index - 1));
-                }
-                task
-            })
-            .collect();
-
-        let started = std::time::Instant::now();
-        assert!(assert_acyclic_parents(&tasks).is_ok());
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[tokio::test]
@@ -3358,124 +2045,6 @@ mod tests {
                 .await,
             Err(ServiceError::UnprocessableEntity(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn updates_task_description_without_touching_wiring() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let mut draft = new_task("implement");
-        draft.parent = Some(goal);
-        let created = service.create_task(&draft).await.unwrap();
-
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let updated = service
-            .update_task(
-                created.id,
-                &TaskPatch {
-                    name: None,
-                    description: Some("recalibrated widget".to_string()),
-                    content: None,
-                    properties: None,
-                    parent: None,
-                    depends_on: None,
-                    affects: None,
-                    tags: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(updated.id, created.id);
-        assert_eq!(updated.name, "implement");
-        assert_eq!(updated.description, "recalibrated widget");
-        assert_ne!(updated.updated_at, created.updated_at);
-
-        let neighbors = service
-            .neighbors(created.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
-        assert_eq!(neighbors.len(), 1);
-        assert_eq!(neighbors[0].node.id, goal);
-
-        let page = service
-            .search(
-                Some("recalibrated widget"),
-                &[],
-                &Default::default(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(page.hits[0].node.id, created.id);
-    }
-
-    #[tokio::test]
-    async fn rejects_empty_or_non_task_patch() {
-        let service = service().await;
-        let goal_kind = seeded_kind(&service, "goal").await;
-        let goal = service
-            .upsert_node(&node(goal_kind, "g", ""))
-            .await
-            .unwrap();
-
-        assert!(matches!(
-            service
-                .update_task(
-                    goal.id,
-                    &TaskPatch {
-                        name: None,
-                        description: None,
-                        content: None,
-                        properties: None,
-                        parent: None,
-                        depends_on: None,
-                        affects: None,
-                        tags: None,
-                    },
-                )
-                .await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-        assert!(matches!(
-            service
-                .update_task(
-                    goal.id,
-                    &TaskPatch {
-                        name: None,
-                        description: Some("x".to_string()),
-                        content: None,
-                        properties: None,
-                        parent: None,
-                        depends_on: None,
-                        affects: None,
-                        tags: None,
-                    },
-                )
-                .await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-        assert_eq!(
-            service
-                .update_task(
-                    404,
-                    &TaskPatch {
-                        name: None,
-                        description: Some("x".to_string()),
-                        content: None,
-                        properties: None,
-                        parent: None,
-                        depends_on: None,
-                        affects: None,
-                        tags: None,
-                    },
-                )
-                .await
-                .unwrap_err(),
-            ServiceError::EntityNotFound
-        );
     }
 
     #[tokio::test]
@@ -3674,9 +2243,10 @@ mod tests {
                 kind: Some("task".to_string()),
                 scope: SearchScope::All,
                 reach: ReachFilter {
+                    direction: QueryDirection::Incoming,
                     within: Some(repo),
                     via: Some("belongs_to".to_string()),
-                    descend: None,
+                    descend: Some("part_of".to_string()),
                 },
                 name: None,
                 name_contains: None,
@@ -3695,6 +2265,7 @@ mod tests {
                 kind: Some("goal".to_string()),
                 scope: SearchScope::All,
                 reach: ReachFilter {
+                    direction: QueryDirection::Incoming,
                     within: Some(repo),
                     via: Some("belongs_to".to_string()),
                     descend: Some("none".to_string()),
@@ -3714,6 +2285,683 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replaces_an_edge_set_and_reports_the_diff() {
+        let service = service().await;
+        let (_repo, _goal, _other_goal, task, other_task) = repo_goal_task_graph(&service).await;
+        let task_kind = seeded_kind(&service, "task").await;
+        let third = service
+            .upsert_node(&node(task_kind, "third task", ""))
+            .await
+            .unwrap();
+
+        let report = service
+            .replace_edge_set(
+                other_task,
+                "depends_on",
+                NeighborDirection::Outgoing,
+                &[task, third.id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.kept, Vec::<i64>::new());
+        assert_eq!(report.added.len(), 2);
+        assert!(report.removed.is_empty());
+
+        let report = service
+            .replace_edge_set(
+                other_task,
+                "depends_on",
+                NeighborDirection::Outgoing,
+                &[third.id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.added, Vec::<i64>::new());
+        assert_eq!(report.kept, vec![third.id]);
+        let mut removed = report.removed.clone();
+        removed.sort_unstable();
+        let mut expected = vec![task];
+        expected.sort_unstable();
+        assert_eq!(removed, expected);
+
+        let mut targets: Vec<i64> = service
+            .neighbors(other_task, NeighborDirection::Outgoing, Some("depends_on"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|neighbor| neighbor.node.id)
+            .collect();
+        targets.sort_unstable();
+        assert_eq!(targets, vec![third.id]);
+
+        let cleared = service
+            .replace_edge_set(other_task, "depends_on", NeighborDirection::Outgoing, &[])
+            .await
+            .unwrap();
+        assert_eq!(cleared.removed, vec![third.id]);
+        assert!(
+            service
+                .neighbors(other_task, NeighborDirection::Outgoing, Some("depends_on"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn edge_set_replacement_rolls_back_on_a_contract_violation() {
+        let service = service().await;
+        let (_repo, goal, other_goal, task, _other_task) = repo_goal_task_graph(&service).await;
+        let goal_kind = seeded_kind(&service, "goal").await;
+        let mut single = edge_type("primary_goal", "task -> goal, one only");
+        single.single_outgoing = true;
+        single.source_kinds = Some("task".to_string());
+        single.destination_kinds = Some("goal".to_string());
+        service.create_edge_type(&single).await.unwrap();
+        let primary = seeded_edge_type(&service, "primary_goal").await;
+        let extra_goal = service
+            .upsert_node(&node(goal_kind, "second goal", ""))
+            .await
+            .unwrap();
+        service
+            .add_edge(&Edge {
+                source: task,
+                destination: goal,
+                edge_type_id: primary,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let error = service
+            .replace_edge_set(
+                task,
+                "primary_goal",
+                NeighborDirection::Outgoing,
+                &[extra_goal.id, other_goal],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ServiceError::UnprocessableEntity(message) if message.contains("one outgoing edge")),
+            "expected the single_outgoing trigger to fire, got {error}"
+        );
+
+        let survivors: Vec<i64> = service
+            .neighbors(task, NeighborDirection::Outgoing, Some("primary_goal"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|neighbor| neighbor.node.id)
+            .collect();
+        assert_eq!(
+            survivors,
+            vec![goal],
+            "the removed edge must come back when the insert fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_edge_set_replacements() {
+        let service = service().await;
+        let (_repo, _goal, _other_goal, task, _other_task) = repo_goal_task_graph(&service).await;
+
+        for (edge_type, direction, neighbors, expected) in [
+            (
+                "bogus",
+                NeighborDirection::Outgoing,
+                vec![task],
+                "is not defined",
+            ),
+            (
+                "depends_on",
+                NeighborDirection::Both,
+                vec![task],
+                "direction=outgoing or direction=incoming",
+            ),
+            (
+                "depends_on",
+                NeighborDirection::Outgoing,
+                vec![9999],
+                "references unknown node",
+            ),
+        ] {
+            let error = service
+                .replace_edge_set(task, edge_type, direction, &neighbors)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, ServiceError::UnprocessableEntity(message) if message.contains(expected)),
+                "expected {expected}, got {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn requires_a_descend_when_within_is_set() {
+        let service = service().await;
+        let (repo, ..) = repo_goal_task_graph(&service).await;
+
+        let error = service
+            .list_nodes(&NodeFilter {
+                properties: Default::default(),
+                kind: None,
+                scope: SearchScope::All,
+                reach: ReachFilter {
+                    within: Some(repo),
+                    via: None,
+                    descend: None,
+                    direction: QueryDirection::Incoming,
+                },
+                name: None,
+                name_contains: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ServiceError::UnprocessableEntity(message) if message.contains("descend is required")
+        ));
+
+        let seeded = service
+            .list_nodes(&NodeFilter {
+                properties: Default::default(),
+                kind: None,
+                scope: SearchScope::All,
+                reach: ReachFilter {
+                    within: Some(repo),
+                    via: None,
+                    descend: Some("none".to_string()),
+                    direction: QueryDirection::Incoming,
+                },
+                name: None,
+                name_contains: None,
+            })
+            .await
+            .unwrap();
+        assert!(seeded.iter().any(|node| node.id == repo));
+    }
+
+    #[tokio::test]
+    async fn walks_ancestry_or_subtree_by_direction() {
+        let service = service().await;
+        let kind = seeded_kind(&service, "db_table").await;
+        let references = seeded_edge_type(&service, "references").await;
+        let a = service.upsert_node(&node(kind, "a", "")).await.unwrap();
+        let b = service.upsert_node(&node(kind, "b", "")).await.unwrap();
+        let c = service.upsert_node(&node(kind, "c", "")).await.unwrap();
+        for (source, destination) in [(a.id, b.id), (b.id, c.id)] {
+            service
+                .add_edge(&Edge {
+                    source,
+                    destination,
+                    edge_type_id: references,
+                    created_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let reach = |direction| NodeFilter {
+            properties: Default::default(),
+            kind: None,
+            scope: SearchScope::All,
+            reach: ReachFilter {
+                within: Some(a.id),
+                via: None,
+                descend: Some("references".to_string()),
+                direction,
+            },
+            name: None,
+            name_contains: None,
+        };
+
+        let downward = service
+            .list_nodes(&reach(QueryDirection::Outgoing))
+            .await
+            .unwrap();
+        assert_eq!(
+            downward.iter().map(|node| node.id).collect::<Vec<_>>(),
+            vec![a.id, b.id, c.id]
+        );
+
+        let upward = service
+            .list_nodes(&reach(QueryDirection::Incoming))
+            .await
+            .unwrap();
+        assert_eq!(
+            upward.iter().map(|node| node.id).collect::<Vec<_>>(),
+            vec![a.id, b.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn filters_with_positive_and_negated_edge_predicates() {
+        let service = service().await;
+        let kind = seeded_kind(&service, "db_table").await;
+        let references = seeded_edge_type(&service, "references").await;
+        let target = service
+            .upsert_node(&node(kind, "target", ""))
+            .await
+            .unwrap();
+        let lonely = service
+            .upsert_node(&node(kind, "lonely", ""))
+            .await
+            .unwrap();
+        service
+            .add_edge(&Edge {
+                source: lonely.id,
+                destination: target.id,
+                edge_type_id: references,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let condition = |direction| QueryRequest {
+            kind: Some("db_table".to_string()),
+            not_has_edge: Some(EdgeCondition::by_type("references", direction)),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let unreferenced = service
+            .query(&condition(QueryDirection::Incoming))
+            .await
+            .unwrap();
+        assert_eq!(unreferenced.total, 1);
+        assert_eq!(unreferenced.items[0]["id"], serde_json::json!(lonely.id));
+
+        let mut referenced = condition(QueryDirection::Incoming);
+        referenced.has_edge = referenced.not_has_edge.take();
+        let hit = service.query(&referenced).await.unwrap();
+        assert_eq!(hit.total, 1);
+        assert_eq!(hit.items[0]["id"], serde_json::json!(target.id));
+
+        let outgoing = service
+            .query(&QueryRequest {
+                kind: Some("db_table".to_string()),
+                has_edge: Some(EdgeCondition::by_type(
+                    "references",
+                    QueryDirection::Outgoing,
+                )),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(outgoing.total, 1);
+        assert_eq!(outgoing.items[0]["id"], serde_json::json!(lonely.id));
+    }
+
+    #[tokio::test]
+    async fn nested_edge_predicate_finds_blocked_tasks() {
+        let service = service().await;
+        let (_repo, _goal, _other_goal, dependency, _other_task) =
+            repo_goal_task_graph(&service).await;
+        let task_kind = seeded_kind(&service, "task").await;
+        let change_kind = seeded_kind(&service, "change").await;
+        let depends_on = seeded_edge_type(&service, "depends_on").await;
+        let implements = seeded_edge_type(&service, "implements").await;
+
+        let done_dependency = service
+            .upsert_node(&node(task_kind, "done dependency", ""))
+            .await
+            .unwrap();
+        let change = service
+            .upsert_node(&node(change_kind, "landed commit", ""))
+            .await
+            .unwrap();
+        service
+            .add_edge(&Edge {
+                source: change.id,
+                destination: done_dependency.id,
+                edge_type_id: implements,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let blocked = service
+            .upsert_node(&node(task_kind, "blocked task", ""))
+            .await
+            .unwrap();
+        let ready = service
+            .upsert_node(&node(task_kind, "ready task", ""))
+            .await
+            .unwrap();
+        for (source, destination) in [(blocked.id, dependency), (ready.id, done_dependency.id)] {
+            service
+                .add_edge(&Edge {
+                    source,
+                    destination,
+                    edge_type_id: depends_on,
+                    created_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let blocked_tasks = service
+            .query(&QueryRequest {
+                kind: Some("task".to_string()),
+                has_edge: Some(
+                    EdgeCondition::by_type("depends_on", QueryDirection::Outgoing)
+                        .with_and(EdgeCondition::any_resolving(QueryDirection::Incoming).negated()),
+                ),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(blocked_tasks.total, 1);
+        assert_eq!(blocked_tasks.items[0]["id"], serde_json::json!(blocked.id));
+
+        let unblocked = service
+            .query(&QueryRequest {
+                kind: Some("task".to_string()),
+                has_edge: Some(
+                    EdgeCondition::by_type("depends_on", QueryDirection::Outgoing)
+                        .with_and(EdgeCondition::any_resolving(QueryDirection::Incoming)),
+                ),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(unblocked.total, 1);
+        assert_eq!(unblocked.items[0]["id"], serde_json::json!(ready.id));
+    }
+
+    #[tokio::test]
+    async fn query_expands_edges_around_each_row() {
+        let service = service().await;
+        let (_repo, _goal, _other_goal, task, other_task) = repo_goal_task_graph(&service).await;
+        let change_kind = seeded_kind(&service, "change").await;
+        let depends_on = seeded_edge_type(&service, "depends_on").await;
+        let implements = seeded_edge_type(&service, "implements").await;
+
+        service
+            .add_edge(&Edge {
+                source: other_task,
+                destination: task,
+                edge_type_id: depends_on,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let change = service
+            .upsert_node(&node(change_kind, "expanded-commit", ""))
+            .await
+            .unwrap();
+        service
+            .add_edge(&Edge {
+                source: change.id,
+                destination: task,
+                edge_type_id: implements,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let page = service
+            .query(&QueryRequest {
+                kind: Some("task".to_string()),
+                expand: vec![
+                    ExpandEdge {
+                        direction: QueryDirection::Outgoing,
+                        edge_type: Some("depends_on".to_string()),
+                        resolves: false,
+                    },
+                    ExpandEdge {
+                        direction: QueryDirection::Incoming,
+                        edge_type: Some("implements".to_string()),
+                        resolves: false,
+                    },
+                ],
+                limit: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let row = |id: i64| {
+            page.items
+                .iter()
+                .find(|item| item["id"] == serde_json::json!(id))
+                .cloned()
+                .expect("row present")
+        };
+
+        let blocked = row(other_task);
+        assert_eq!(blocked["edges"][0]["edge_type"], "depends_on");
+        assert_eq!(blocked["edges"][0]["direction"], "outgoing");
+        assert_eq!(blocked["edges"][0]["node"]["id"], serde_json::json!(task));
+
+        let implemented = row(task);
+        assert_eq!(implemented["edges"].as_array().unwrap().len(), 1);
+        assert_eq!(implemented["edges"][0]["edge_type"], "implements");
+        assert_eq!(implemented["edges"][0]["direction"], "incoming");
+        assert_eq!(
+            implemented["edges"][0]["node"]["id"],
+            serde_json::json!(change.id)
+        );
+        assert_eq!(implemented["edges"][0]["node"]["kind"], "change");
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_expansions() {
+        let service = service().await;
+        let error = service
+            .query(&QueryRequest {
+                expand: vec![ExpandEdge {
+                    direction: QueryDirection::Both,
+                    edge_type: Some("bogus".to_string()),
+                    resolves: false,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ServiceError::UnprocessableEntity(message) if message.contains("is not defined")
+        ));
+
+        let error = service
+            .query(&QueryRequest {
+                select: QuerySelect::Edges,
+                expand: vec![ExpandEdge {
+                    direction: QueryDirection::Both,
+                    edge_type: Some("depends_on".to_string()),
+                    resolves: false,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ServiceError::UnprocessableEntity(message) if message.contains("select=nodes")
+        ));
+
+        let too_many = vec![
+            ExpandEdge {
+                direction: QueryDirection::Both,
+                edge_type: Some("depends_on".to_string()),
+                resolves: false,
+            };
+            MAX_EXPAND_GROUPS + 1
+        ];
+        let error = service
+            .query(&QueryRequest {
+                expand: too_many,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ServiceError::UnprocessableEntity(message) if message.contains("expand groups")
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_an_oversized_edge_set() {
+        let service = service().await;
+        let (_repo, _goal, _other_goal, task, _other_task) = repo_goal_task_graph(&service).await;
+        let neighbors: Vec<i64> = (1..=(MAX_BATCH_IDS + 1) as i64).collect();
+        let error = service
+            .replace_edge_set(task, "depends_on", NeighborDirection::Outgoing, &neighbors)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ServiceError::UnprocessableEntity(message) if message.contains("at most 200 neighbours")),
+            "expected the neighbour cap, got {error}"
+        );
+
+        let deduped: Vec<i64> = (1..=(MAX_BATCH_IDS + 1) as i64)
+            .chain(std::iter::once(1))
+            .collect();
+        let error = service
+            .replace_edge_set(task, "depends_on", NeighborDirection::Outgoing, &deduped)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ServiceError::UnprocessableEntity(message) if message.contains("at most 200 neighbours")),
+            "duplicates must not launder an oversized set, got {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounds_expanded_edges_per_row() {
+        let service = service().await;
+        let kind = seeded_kind(&service, "db_table").await;
+        let references = seeded_edge_type(&service, "references").await;
+        let hub = service.upsert_node(&node(kind, "hub", "")).await.unwrap();
+        for index in 0..60 {
+            let leaf = service
+                .upsert_node(&node(kind, &format!("leaf {index}"), ""))
+                .await
+                .unwrap();
+            service
+                .add_edge(&Edge {
+                    source: hub.id,
+                    destination: leaf.id,
+                    edge_type_id: references,
+                    created_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let page = service
+            .query(&QueryRequest {
+                kind: Some("db_table".to_string()),
+                name: Some("hub".to_string()),
+                expand: vec![ExpandEdge {
+                    direction: QueryDirection::Outgoing,
+                    edge_type: Some("references".to_string()),
+                    resolves: false,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let row = &page.items[0];
+        assert_eq!(
+            row["edges"].as_array().unwrap().len(),
+            MAX_EXPANDED_EDGES_PER_ROW,
+            "the per-row budget clips the expanded edges"
+        );
+        assert_eq!(
+            row["edges_dropped"],
+            serde_json::json!(60 - MAX_EXPANDED_EDGES_PER_ROW)
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_edge_conditions() {
+        let service = service().await;
+        let condition = |condition: EdgeCondition| QueryRequest {
+            has_edge: Some(condition),
+            limit: Some(1),
+            ..Default::default()
+        };
+
+        for (request, expected) in [
+            (
+                condition(EdgeCondition::by_type("depends_on", QueryDirection::Both).negated()),
+                "negate is only valid inside",
+            ),
+            (
+                condition(
+                    EdgeCondition::by_type("depends_on", QueryDirection::Both).with_and(
+                        EdgeCondition::by_type("depends_on", QueryDirection::Both)
+                            .with_and(EdgeCondition::by_type("depends_on", QueryDirection::Both)),
+                    ),
+                ),
+                "nests one level deep",
+            ),
+            (
+                condition(EdgeCondition {
+                    edge_type: None,
+                    resolves: false,
+                    direction: QueryDirection::Both,
+                    negate: false,
+                    and: None,
+                }),
+                "needs edge_type or resolves",
+            ),
+            (
+                condition(EdgeCondition {
+                    edge_type: Some("depends_on".to_string()),
+                    resolves: true,
+                    direction: QueryDirection::Both,
+                    negate: false,
+                    and: None,
+                }),
+                "not both",
+            ),
+            (
+                condition(EdgeCondition::by_type("bogus", QueryDirection::Both)),
+                "is not defined",
+            ),
+        ] {
+            let error = service.query(&request).await.unwrap_err();
+            assert!(
+                matches!(&error, ServiceError::UnprocessableEntity(message) if message.contains(expected)),
+                "expected {expected}, got {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn import_conflict_error_refuses_to_overwrite() {
+        let service = service().await;
+        let mut draft = import_draft(vec![import_node(None, "decision", "keep me")], vec![]);
+        draft.on_conflict = ImportConflict::Error;
+        let created = service.import_graph(&draft).await.unwrap();
+        assert_eq!(created.nodes_created(), 1);
+
+        let error = service.import_graph(&draft).await.unwrap_err();
+        assert!(matches!(
+            error,
+            ServiceError::Conflict(message) if message.contains("already exists")
+        ));
+        let still_there = service
+            .list_nodes(&NodeFilter {
+                properties: Default::default(),
+                kind: Some("decision".to_string()),
+                scope: SearchScope::All,
+                reach: ReachFilter::default(),
+                name: Some("keep me".to_string()),
+                name_contains: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(still_there.len(), 1);
+    }
+
+    #[tokio::test]
     async fn rejects_invalid_node_filters() {
         let service = service().await;
         let (repo, ..) = repo_goal_task_graph(&service).await;
@@ -3725,6 +2973,7 @@ mod tests {
                     kind: None,
                     scope: SearchScope::All,
                     reach: ReachFilter {
+                        direction: QueryDirection::Incoming,
                         within: None,
                         via: Some("belongs_to".to_string()),
                         descend: None,
@@ -3742,6 +2991,7 @@ mod tests {
                     kind: None,
                     scope: SearchScope::All,
                     reach: ReachFilter {
+                        direction: QueryDirection::Incoming,
                         within: Some(repo),
                         via: Some("nope".to_string()),
                         descend: None,
@@ -3759,6 +3009,7 @@ mod tests {
                     kind: None,
                     scope: SearchScope::All,
                     reach: ReachFilter {
+                        direction: QueryDirection::Incoming,
                         within: Some(repo),
                         via: Some(DESCEND_NONE.to_string()),
                         descend: None,
@@ -3776,6 +3027,7 @@ mod tests {
                     kind: None,
                     scope: SearchScope::All,
                     reach: ReachFilter {
+                        direction: QueryDirection::Incoming,
                         within: Some(9999),
                         via: None,
                         descend: None,
@@ -3817,9 +3069,10 @@ mod tests {
             kind: Some("task".to_string()),
             scope,
             reach: ReachFilter {
+                direction: QueryDirection::Incoming,
                 within: Some(repo),
                 via: Some("belongs_to".to_string()),
-                descend: None,
+                descend: Some("part_of".to_string()),
             },
             name: None,
             name_contains: None,
@@ -3862,270 +3115,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![task]
         );
-    }
-
-    #[tokio::test]
-    async fn plan_anchor_wires_the_goal_to_the_anchor_node() {
-        let service = service().await;
-        let repo_kind = seeded_kind(&service, "repo").await;
-        let belongs_to = seeded_edge_type(&service, "belongs_to").await;
-        let repo = service
-            .upsert_node(&node(repo_kind, "acme/widget", ""))
-            .await
-            .unwrap();
-
-        let draft = |anchor: PlanAnchorDraft, goal: &str| PlanDraft {
-            goal: Some(PlanGoalDraft {
-                id: 0,
-                name: goal.to_string(),
-                description: String::new(),
-                content: String::new(),
-                properties: None,
-                tags: None,
-            }),
-            goal_id: None,
-            anchor: Some(anchor),
-            tasks: vec![plan_task("a", None, &[])],
-        };
-
-        let plan = service
-            .create_plan(&draft(
-                PlanAnchorDraft {
-                    node_id: repo.id,
-                    edge_type: "belongs_to".to_string(),
-                },
-                "ship widget",
-            ))
-            .await
-            .unwrap();
-        let goal = plan.goal.as_ref().expect("goal created");
-        let neighbors = service
-            .neighbors(goal.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
-        assert!(neighbors.iter().any(
-            |neighbor| neighbor.edge.edge_type_id == belongs_to && neighbor.node.id == repo.id
-        ));
-
-        assert!(matches!(
-            service
-                .create_plan(&draft(
-                    PlanAnchorDraft {
-                        node_id: repo.id,
-                        edge_type: "contains".to_string(),
-                    },
-                    "invalid contract",
-                ))
-                .await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-        assert!(matches!(
-            service
-                .create_plan(&draft(
-                    PlanAnchorDraft {
-                        node_id: 9999,
-                        edge_type: "belongs_to".to_string(),
-                    },
-                    "missing anchor",
-                ))
-                .await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-        assert!(matches!(
-            service
-                .create_plan(&draft(
-                    PlanAnchorDraft {
-                        node_id: repo.id,
-                        edge_type: "nope".to_string(),
-                    },
-                    "unknown edge type",
-                ))
-                .await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn requires_a_parent_for_standalone_tasks() {
-        let service = service().await;
-        let error = service.create_task(&new_task("orphan")).await.unwrap_err();
-        assert!(rejection(error).contains("requires a parent"));
-        assert!(
-            service
-                .list_nodes(&NodeFilter::default())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_unanchored_task_parents() {
-        let service = service().await;
-        let goal_kind = seeded_kind(&service, "goal").await;
-        let goal = service
-            .upsert_node(&node(goal_kind, "loose goal", ""))
-            .await
-            .unwrap();
-
-        let mut draft = new_task("a");
-        draft.parent = Some(goal.id);
-        let error = service.create_task(&draft).await.unwrap_err();
-        assert!(rejection(error).contains("is not attached to a repo"));
-        assert_eq!(
-            service
-                .list_nodes(&NodeFilter::default())
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn anchors_task_parents_transitively() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-
-        let mut parent = new_task("parent");
-        parent.parent = Some(goal);
-        let parent = service.create_task(&parent).await.unwrap();
-
-        let mut child = new_task("child");
-        child.parent = Some(parent.id);
-        let child = service.create_task(&child).await.unwrap();
-
-        let neighbors = service
-            .neighbors(child.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
-        assert_eq!(neighbors.len(), 1);
-        assert_eq!(neighbors[0].node.id, parent.id);
-    }
-
-    #[tokio::test]
-    async fn requires_an_anchor_for_new_plan_goals() {
-        let service = service().await;
-        let draft = PlanDraft {
-            goal: Some(PlanGoalDraft {
-                id: 0,
-                name: "ship feature".to_string(),
-                description: String::new(),
-                content: String::new(),
-                properties: None,
-                tags: None,
-            }),
-            goal_id: None,
-            anchor: None,
-            tasks: vec![plan_task("a", None, &[])],
-        };
-        let error = service.create_plan(&draft).await.unwrap_err();
-        assert!(rejection(error).contains("requires an anchor"));
-        assert!(
-            service
-                .list_nodes(&NodeFilter::default())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_unanchored_existing_goal_without_an_anchor() {
-        let service = service().await;
-        let goal_kind = seeded_kind(&service, "goal").await;
-        let goal = service
-            .upsert_node(&node(goal_kind, "loose goal", ""))
-            .await
-            .unwrap();
-
-        let draft = PlanDraft {
-            goal: None,
-            goal_id: Some(goal.id),
-            anchor: None,
-            tasks: vec![plan_task("a", None, &[])],
-        };
-        let error = service.create_plan(&draft).await.unwrap_err();
-        assert!(rejection(error).contains("is not attached to a repo"));
-
-        let repo = seeded_repo(&service).await;
-        let anchored = PlanDraft {
-            goal: None,
-            goal_id: Some(goal.id),
-            anchor: Some(PlanAnchorDraft {
-                node_id: repo,
-                edge_type: "belongs_to".to_string(),
-            }),
-            tasks: vec![plan_task("a", None, &[])],
-        };
-        assert!(service.create_plan(&anchored).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn rejects_re_anchoring_a_goal_to_a_second_repo() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let repo_kind = seeded_kind(&service, "repo").await;
-        let belongs_to = seeded_edge_type(&service, "belongs_to").await;
-        let other_repo = service
-            .upsert_node(&node(repo_kind, "acme/other", ""))
-            .await
-            .unwrap()
-            .id;
-
-        let draft = PlanDraft {
-            goal: None,
-            goal_id: Some(goal),
-            anchor: Some(PlanAnchorDraft {
-                node_id: other_repo,
-                edge_type: "belongs_to".to_string(),
-            }),
-            tasks: vec![plan_task("a", None, &[])],
-        };
-        let error = service.create_plan(&draft).await.unwrap_err();
-        assert!(rejection(error).contains("allows one outgoing edge"));
-
-        assert!(matches!(
-            service
-                .add_edge(&Edge {
-                    source: goal,
-                    destination: other_repo,
-                    edge_type_id: belongs_to,
-                    created_at: String::new(),
-                })
-                .await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-
-        let anchored_once = service
-            .list_nodes(&NodeFilter {
-                properties: Default::default(),
-                kind: Some("goal".to_string()),
-                scope: SearchScope::All,
-                reach: ReachFilter {
-                    within: Some(other_repo),
-                    via: Some("belongs_to".to_string()),
-                    descend: Some("none".to_string()),
-                },
-                name: None,
-                name_contains: None,
-            })
-            .await
-            .unwrap();
-        assert!(anchored_once.is_empty());
-
-        let same_repo = PlanDraft {
-            goal: None,
-            goal_id: Some(goal),
-            anchor: Some(PlanAnchorDraft {
-                node_id: repo,
-                edge_type: "belongs_to".to_string(),
-            }),
-            tasks: vec![plan_task("a", None, &[])],
-        };
-        assert!(service.create_plan(&same_repo).await.is_ok());
     }
 
     #[tokio::test]
@@ -5370,165 +4359,6 @@ mod tests {
         remove_sqlite(&path);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_task_and_plan_writes_succeed() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "memgraph-task-writes-{}-{unique}.sqlite",
-            std::process::id()
-        ));
-        let service = file_service(&path).await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-
-        let mut handles = Vec::new();
-        for index in 0..8 {
-            let service = service.clone();
-            handles.push(tokio::spawn(async move {
-                let mut task = new_task(&format!("concurrent task {index}"));
-                task.parent = Some(goal);
-                task.tags = Some(vec![format!("tag{index}")]);
-                service.create_task(&task).await
-            }));
-        }
-        for handle in handles {
-            handle
-                .await
-                .unwrap()
-                .expect("concurrent task write succeeds");
-        }
-
-        let mut handles = Vec::new();
-        for index in 0..8 {
-            let service = service.clone();
-            handles.push(tokio::spawn(async move {
-                let mut task = plan_task(&format!("plan task {index}"), None, &[]);
-                task.tags = Some(vec![format!("plan{index}")]);
-                let mut draft = plan_draft(repo, vec![task]);
-                let plan_goal = draft.goal.as_mut().expect("goal");
-                plan_goal.name = format!("concurrent goal {index}");
-                plan_goal.tags = Some(vec![format!("goal{index}")]);
-                service.create_plan(&draft).await
-            }));
-        }
-        for handle in handles {
-            handle
-                .await
-                .unwrap()
-                .expect("concurrent plan write succeeds");
-        }
-
-        let mut existing = new_task("upsert target");
-        existing.parent = Some(goal);
-        let target = service.create_task(&existing).await.unwrap().id;
-        let mut handles = Vec::new();
-        for index in 0..8 {
-            let service = service.clone();
-            handles.push(tokio::spawn(async move {
-                let mut task = new_task("upsert target");
-                task.id = target;
-                task.parent = Some(goal);
-                task.description = format!("update {index}");
-                task.tags = Some(vec![format!("upsert{index}")]);
-                service.create_task(&task).await
-            }));
-        }
-        for handle in handles {
-            handle
-                .await
-                .unwrap()
-                .expect("concurrent task upsert succeeds");
-        }
-
-        drop(service);
-        remove_sqlite(&path);
-    }
-
-    #[tokio::test]
-    async fn rejects_duplicate_task_names_in_a_plan() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let mut first = plan_task("a", None, &[]);
-        let mut second = plan_task("b", None, &[]);
-        first.name = "write tests".to_string();
-        second.name = "write tests".to_string();
-
-        let error = service
-            .create_plan(&PlanDraft {
-                goal: Some(PlanGoalDraft {
-                    id: 0,
-                    name: "ship widgets".to_string(),
-                    description: String::new(),
-                    content: String::new(),
-                    properties: None,
-                    tags: None,
-                }),
-                goal_id: None,
-                anchor: Some(PlanAnchorDraft {
-                    node_id: repo,
-                    edge_type: "belongs_to".to_string(),
-                }),
-                tasks: vec![first, second],
-            })
-            .await
-            .unwrap_err();
-        assert!(rejection(error).contains("share the name"));
-    }
-
-    #[tokio::test]
-    async fn rejects_a_task_name_that_already_exists() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let mut first = plan_task("a", None, &[]);
-        first.name = "shared task".to_string();
-        service
-            .create_plan(&PlanDraft {
-                goal: Some(PlanGoalDraft {
-                    id: 0,
-                    name: "first goal".to_string(),
-                    description: String::new(),
-                    content: String::new(),
-                    properties: None,
-                    tags: None,
-                }),
-                goal_id: None,
-                anchor: Some(PlanAnchorDraft {
-                    node_id: repo,
-                    edge_type: "belongs_to".to_string(),
-                }),
-                tasks: vec![first],
-            })
-            .await
-            .unwrap();
-
-        let mut second = plan_task("b", None, &[]);
-        second.name = "shared task".to_string();
-        let error = service
-            .create_plan(&PlanDraft {
-                goal: Some(PlanGoalDraft {
-                    id: 0,
-                    name: "second goal".to_string(),
-                    description: String::new(),
-                    content: String::new(),
-                    properties: None,
-                    tags: None,
-                }),
-                goal_id: None,
-                anchor: Some(PlanAnchorDraft {
-                    node_id: repo,
-                    edge_type: "belongs_to".to_string(),
-                }),
-                tasks: vec![second],
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(error, ServiceError::Conflict(_)));
-        assert!(error.to_string().contains("unique per kind"));
-    }
-
     #[tokio::test]
     async fn import_accepts_natural_key_edge_endpoints() {
         let service = service().await;
@@ -5828,98 +4658,6 @@ mod tests {
             .unwrap();
         assert_eq!(tags, vec!["two"]);
         assert_ne!(updated.updated_at, node.updated_at);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_task_rename_and_patch_preserve_both_fields() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "memgraph-task-update-{}-{unique}.sqlite",
-            std::process::id()
-        ));
-        let service = file_service(&path).await;
-        let repo_kind = seeded_kind(&service, "repo").await;
-        let goal_kind = seeded_kind(&service, "goal").await;
-        let task_kind = seeded_kind(&service, "task").await;
-        let part_of = seeded_edge_type(&service, "part_of").await;
-        let repo = service
-            .create_node(&node(repo_kind, "acme/widget", ""), &[])
-            .await
-            .unwrap()
-            .0;
-        let goal = service
-            .create_node(&node(goal_kind, "race goal", ""), &[])
-            .await
-            .unwrap()
-            .0;
-        let task = service
-            .create_node(&node(task_kind, "race task 0", ""), &[])
-            .await
-            .unwrap()
-            .0;
-        service
-            .add_edge(&Edge {
-                source: task.id,
-                destination: goal.id,
-                edge_type_id: part_of,
-                created_at: String::new(),
-            })
-            .await
-            .unwrap();
-        let _ = repo;
-
-        for index in 0..20 {
-            let name = format!("race task {index}");
-            let description = format!("version-{index}");
-            let left = {
-                let service = service.clone();
-                let name = name.clone();
-                tokio::spawn(async move {
-                    service
-                        .update_task(
-                            task.id,
-                            &TaskPatch {
-                                name: Some(name),
-                                description: None,
-                                content: None,
-                                properties: None,
-                                parent: None,
-                                depends_on: None,
-                                affects: None,
-                                tags: None,
-                            },
-                        )
-                        .await
-                })
-            };
-            let right = {
-                let service = service.clone();
-                let description = description.clone();
-                tokio::spawn(async move {
-                    service
-                        .update_node(
-                            task.id,
-                            &NodePatch {
-                                description: Some(description),
-                                ..NodePatch::default()
-                            },
-                        )
-                        .await
-                })
-            };
-            left.await.unwrap().expect("task rename");
-            right.await.unwrap().expect("node patch");
-
-            let current = service.get_node(task.id).await.unwrap();
-            assert_eq!(current.name, name);
-            assert_eq!(current.description, description);
-        }
-
-        drop(service);
-        remove_sqlite(&path);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6726,58 +5464,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tasks_and_plans_enforce_and_store_declared_properties() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        service
-            .apply_pack(&PackDraft {
-                node_kinds: vec![PackNodeKind {
-                    name: "task".to_string(),
-                    description: None,
-                    unique_name: None,
-                    properties: Some(vec![property("owner", "string", true)]),
-                    strict_properties: None,
-                }],
-                edge_types: vec![],
-            })
-            .await
-            .unwrap();
-        let goal = anchored_goal(&service, repo).await;
-
-        let mut draft = new_task("planned child");
-        draft.parent = Some(goal);
-        let error = service.create_task(&draft).await.unwrap_err();
-        assert!(rejection(error).contains("owner"));
-
-        draft.properties = Some(serde_json::json!({"owner": "alice"}));
-        let created = service.create_task(&draft).await.unwrap();
-        assert_eq!(
-            service.node_properties(created.id).await.unwrap(),
-            serde_json::json!({"owner": "alice"})
-        );
-
-        let mut task = plan_task("planned", None, &[]);
-        let error = service
-            .create_plan(&plan_draft(repo, vec![task.clone()]))
-            .await
-            .unwrap_err();
-        assert!(rejection(error).contains("owner"));
-
-        task.properties = Some(serde_json::json!({"owner": "bob"}));
-        let plan = service
-            .create_plan(&plan_draft(repo, vec![task]))
-            .await
-            .unwrap();
-        assert_eq!(
-            service
-                .node_properties(plan.tasks[0].node.id)
-                .await
-                .unwrap(),
-            serde_json::json!({"owner": "bob"})
-        );
-    }
-
-    #[tokio::test]
     async fn skip_mode_does_not_validate_properties_it_will_not_write() {
         let service = service().await;
         service
@@ -6818,32 +5504,6 @@ mod tests {
             })
             .await
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn allows_duplicate_task_names_when_the_kind_opts_out() {
-        let service = service().await;
-        set_task_unique(&service, false).await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-
-        let mut first = new_task("write tests");
-        first.parent = Some(goal);
-        let mut second = new_task("write tests");
-        second.parent = Some(goal);
-        let left = service.create_task(&first).await.unwrap();
-        let right = service.create_task(&second).await.unwrap();
-        assert_eq!(left.name, right.name);
-
-        let mut first = plan_task("a", None, &[]);
-        let mut second = plan_task("b", None, &[]);
-        first.name = "write tests".to_string();
-        second.name = "write tests".to_string();
-        let plan = service
-            .create_plan(&plan_draft(repo, vec![first, second]))
-            .await
-            .unwrap();
-        assert_eq!(plan.tasks.len(), 2);
     }
 
     #[tokio::test]
@@ -7105,30 +5765,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_upsert_rejects_a_kind_change() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let person_kind = seed_person(&service).await;
-        let person = service
-            .create_node(&described_node(person_kind, "Ada", ""), &[])
-            .await
-            .unwrap()
-            .0;
-
-        let mut task = plan_task("a", None, &[]);
-        task.id = person.id;
-        let error = service
-            .create_plan(&plan_draft(repo, vec![task]))
-            .await
-            .unwrap_err();
-        assert!(rejection(error).contains("cannot change kind"));
-        assert_eq!(
-            service.get_node(person.id).await.unwrap().kind_id,
-            person_kind
-        );
-    }
-
-    #[tokio::test]
     async fn import_rejects_bad_ids() {
         let service = service().await;
         for id in [0, -1] {
@@ -7368,43 +6004,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_tasks_respect_strict_property_kinds() {
-        let service = service().await;
-        service
-            .apply_pack(&PackDraft {
-                node_kinds: vec![PackNodeKind {
-                    name: "task".to_string(),
-                    description: None,
-                    unique_name: None,
-                    strict_properties: Some(true),
-                    properties: Some(vec![property("owner", "string", false)]),
-                }],
-                edge_types: vec![],
-            })
-            .await
-            .unwrap();
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-
-        let mut task = new_task("strict task");
-        task.parent = Some(goal);
-        task.properties = Some(serde_json::json!({"extra": 1}));
-        let error = service.create_task(&task).await.unwrap_err();
-        assert!(rejection(error).contains("not declared"));
-
-        task.properties = Some(serde_json::json!({"owner": "a"}));
-        service.create_task(&task).await.unwrap();
-
-        let mut plan_task = plan_task("a", None, &[]);
-        plan_task.properties = Some(serde_json::json!({"extra": 1}));
-        let error = service
-            .create_plan(&plan_draft(repo, vec![plan_task]))
-            .await
-            .unwrap_err();
-        assert!(rejection(error).contains("not declared"));
-    }
-
-    #[tokio::test]
     async fn pack_toggles_strict_properties_and_bumps_version() {
         let service = service().await;
         let before = service
@@ -7591,599 +6190,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_and_plan_writes_store_tags() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-
-        let mut task = new_task("tagged task");
-        task.parent = Some(goal);
-        task.tags = Some(vec!["Repo:X".to_string(), "phase:plan".to_string()]);
-        let created = service.create_task(&task).await.unwrap();
-        assert_eq!(
-            service.node_tags(created.id).await.unwrap(),
-            vec!["phase:plan", "repo:x"]
-        );
-
-        let mut update = new_task("tagged task");
-        update.id = created.id;
-        update.parent = Some(goal);
-        update.description = "changed".to_string();
-        service.create_task(&update).await.unwrap();
-        assert_eq!(
-            service.node_tags(created.id).await.unwrap(),
-            vec!["phase:plan", "repo:x"]
-        );
-
-        service
-            .update_task(
-                created.id,
-                &TaskPatch {
-                    name: None,
-                    description: None,
-                    content: None,
-                    properties: None,
-                    parent: None,
-                    depends_on: None,
-                    affects: None,
-                    tags: Some(vec!["other".to_string()]),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(service.node_tags(created.id).await.unwrap(), vec!["other"]);
-
-        let mut plan_task = plan_task("a", None, &[]);
-        plan_task.tags = Some(vec!["Phase:Build".to_string()]);
-        let mut draft = plan_draft(repo, vec![plan_task]);
-        draft.goal.as_mut().unwrap().tags = Some(vec!["Goal:Ship".to_string()]);
-        let plan = service.create_plan(&draft).await.unwrap();
-        let plan_goal = plan.goal.as_ref().expect("goal").id;
-        assert_eq!(
-            service.node_tags(plan_goal).await.unwrap(),
-            vec!["goal:ship"]
-        );
-        assert_eq!(
-            service.node_tags(plan.tasks[0].node.id).await.unwrap(),
-            vec!["phase:build"]
-        );
-    }
-
-    #[tokio::test]
-    async fn plan_upserts_leave_omitted_tags_and_clear_on_empty() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-
-        let mut task = plan_task("a", None, &[]);
-        task.id = 201;
-        task.tags = Some(vec!["Phase:Build".to_string()]);
-        let mut draft = plan_draft(repo, vec![task]);
-        let goal = draft.goal.as_mut().expect("goal");
-        goal.id = 200;
-        goal.tags = Some(vec!["Goal:Ship".to_string()]);
-        let first = service.create_plan(&draft).await.unwrap();
-        let goal_id = first.goal.as_ref().expect("goal").id;
-        let task_id = first.tasks[0].node.id;
-
-        let mut omitted = plan_draft(repo, vec![plan_task("a", None, &[])]);
-        let goal = omitted.goal.as_mut().expect("goal");
-        goal.id = goal_id;
-        goal.description = "changed".to_string();
-        omitted.tasks[0].id = task_id;
-        omitted.tasks[0].description = "changed".to_string();
-        service.create_plan(&omitted).await.unwrap();
-        assert_eq!(service.node_tags(goal_id).await.unwrap(), vec!["goal:ship"]);
-        assert_eq!(
-            service.node_tags(task_id).await.unwrap(),
-            vec!["phase:build"]
-        );
-
-        let mut cleared = omitted.clone();
-        cleared.goal.as_mut().expect("goal").tags = Some(Vec::new());
-        cleared.tasks[0].tags = Some(Vec::new());
-        service.create_plan(&cleared).await.unwrap();
-        assert!(service.node_tags(goal_id).await.unwrap().is_empty());
-        assert!(service.node_tags(task_id).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn tag_and_property_upserts_bump_updated_at_only_on_change() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-
-        let mut task = new_task("recency task");
-        task.parent = Some(goal);
-        task.tags = Some(vec!["a".to_string()]);
-        task.properties = Some(serde_json::json!({"k": 1}));
-        let created = service.create_task(&task).await.unwrap();
-        let base = service.get_node(created.id).await.unwrap().updated_at;
-
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let mut same = new_task("recency task");
-        same.id = created.id;
-        same.parent = Some(goal);
-        same.tags = Some(vec!["a".to_string()]);
-        same.properties = Some(serde_json::json!({"k": 1}));
-        service.create_task(&same).await.unwrap();
-        assert_eq!(
-            service.get_node(created.id).await.unwrap().updated_at,
-            base,
-            "an unchanged upsert must not bump updated_at"
-        );
-
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let mut tags_only = same.clone();
-        tags_only.tags = Some(vec!["b".to_string()]);
-        service.create_task(&tags_only).await.unwrap();
-        let after_tags = service.get_node(created.id).await.unwrap().updated_at;
-        assert_ne!(after_tags, base, "a tag change must bump updated_at");
-        assert_eq!(service.node_tags(created.id).await.unwrap(), vec!["b"]);
-
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let mut properties_only = same.clone();
-        properties_only.tags = Some(vec!["b".to_string()]);
-        properties_only.properties = Some(serde_json::json!({"k": 2}));
-        service.create_task(&properties_only).await.unwrap();
-        let after_properties = service.get_node(created.id).await.unwrap().updated_at;
-        assert_ne!(
-            after_properties, after_tags,
-            "a property change must bump updated_at"
-        );
-    }
-
-    #[tokio::test]
-    async fn work_views_derive_status_from_implements_and_dependencies() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let goal_kind = seeded_kind(&service, "goal").await;
-        let change_kind = seeded_kind(&service, "change").await;
-        let belongs_to = seeded_edge_type(&service, "belongs_to").await;
-        let implements = seeded_edge_type(&service, "implements").await;
-
-        let mut done = new_task("done task");
-        done.parent = Some(goal);
-        let done = service.create_task(&done).await.unwrap();
-        let mut ready = new_task("ready task");
-        ready.parent = Some(goal);
-        ready.depends_on = vec![done.id];
-        let ready = service.create_task(&ready).await.unwrap();
-        let mut blocked = new_task("blocked task");
-        blocked.parent = Some(goal);
-        blocked.depends_on = vec![ready.id];
-        let blocked = service.create_task(&blocked).await.unwrap();
-
-        let change = service
-            .upsert_node(&node(change_kind, "abc123", ""))
-            .await
-            .unwrap();
-        service
-            .add_edge(&Edge {
-                source: change.id,
-                destination: done.id,
-                edge_type_id: implements,
-                created_at: String::new(),
-            })
-            .await
-            .unwrap();
-
-        let pending = service
-            .work_report(&WorkFilter::default(), false, None, None)
-            .await
-            .unwrap()
-            .items;
-        let statuses: Vec<(&str, WorkStatus)> = pending
-            .iter()
-            .map(|task| (task.name.as_str(), task.status))
-            .collect();
-        assert_eq!(
-            statuses,
-            vec![
-                ("ready task", WorkStatus::Pending),
-                ("blocked task", WorkStatus::Blocked)
-            ]
-        );
-        let ready_entry = pending.iter().find(|task| task.id == ready.id).unwrap();
-        assert_eq!(ready_entry.goal_id, Some(goal));
-        assert_eq!(ready_entry.depends_on.len(), 1);
-        assert!(ready_entry.depends_on[0].done);
-        assert!(ready_entry.implemented_by.is_empty());
-
-        let next = service
-            .work_report(&WorkFilter::default(), true, None, None)
-            .await
-            .unwrap()
-            .items;
-        assert_eq!(
-            next.iter().map(|task| task.id).collect::<Vec<_>>(),
-            vec![ready.id]
-        );
-
-        let (tree_goal, tree) = service.goal_tree(goal, None, None).await.unwrap();
-        let tree = tree.items;
-        assert_eq!(tree_goal.id, goal);
-        assert_eq!(tree.len(), 3);
-        let done_entry = tree.iter().find(|task| task.id == done.id).unwrap();
-        assert_eq!(done_entry.status, WorkStatus::Done);
-        assert_eq!(done_entry.implemented_by.len(), 1);
-        assert_eq!(done_entry.implemented_by[0].name, "abc123");
-
-        let other_goal = service
-            .upsert_node(&node(goal_kind, "other goal", ""))
-            .await
-            .unwrap();
-        service
-            .add_edge(&Edge {
-                source: other_goal.id,
-                destination: repo,
-                edge_type_id: belongs_to,
-                created_at: String::new(),
-            })
-            .await
-            .unwrap();
-        let mut other_task = new_task("other task");
-        other_task.parent = Some(other_goal.id);
-        let other_task = service.create_task(&other_task).await.unwrap();
-
-        let in_goal = service
-            .work_report(
-                &WorkFilter {
-                    goal: Some(goal),
-                    repo: None,
-                },
-                false,
-                None,
-                None,
-            )
-            .await
-            .unwrap()
-            .items;
-        assert!(in_goal.iter().all(|task| task.id != other_task.id));
-        let in_repo = service
-            .work_report(
-                &WorkFilter {
-                    goal: None,
-                    repo: Some(repo),
-                },
-                false,
-                None,
-                None,
-            )
-            .await
-            .unwrap()
-            .items;
-        assert!(in_repo.iter().any(|task| task.id == other_task.id));
-
-        let page = service
-            .work_report(&WorkFilter::default(), false, Some(1), Some(1))
-            .await
-            .unwrap();
-        assert_eq!(page.total, 3);
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.limit, 1);
-        assert_eq!(page.offset, 1);
-
-        assert!(matches!(
-            service.goal_tree(blocked.id, None, None).await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-        assert!(matches!(
-            service.goal_tree(999_999, None, None).await,
-            Err(ServiceError::EntityNotFound)
-        ));
-        assert!(matches!(
-            service
-                .work_report(
-                    &WorkFilter {
-                        goal: Some(done.id),
-                        repo: None,
-                    },
-                    false,
-                    None,
-                    None,
-                )
-                .await,
-            Err(ServiceError::UnprocessableEntity(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn creates_a_change_with_task_and_file_edges() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let file_kind = seeded_kind(&service, "file").await;
-        service
-            .upsert_node(&node(file_kind, "src/lib.rs", ""))
-            .await
-            .unwrap();
-        service
-            .upsert_node(&node(file_kind, "src/main.rs", ""))
-            .await
-            .unwrap();
-        let mut task = new_task("change task");
-        task.parent = Some(goal);
-        let task = service.create_task(&task).await.unwrap();
-
-        let draft = ChangeDraft {
-            commit: "abc123".to_string(),
-            title: "do work".to_string(),
-            summary: "details".to_string(),
-            tasks: vec![NodeSelector::Id(task.id), NodeSelector::Id(task.id)],
-            files: vec!["src/lib.rs".to_string(), " src/main.rs ".to_string()],
-            properties: None,
-            tags: Some(vec!["Repo:X".to_string()]),
-        };
-        let change = service.create_change(&draft).await.unwrap();
-        assert_eq!(change.name, "abc123");
-        assert_eq!(change.description, "do work");
-        assert_eq!(change.content, "details");
-        assert_eq!(service.node_tags(change.id).await.unwrap(), vec!["repo:x"]);
-        let outgoing = service
-            .neighbors(change.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
-        assert_eq!(outgoing.len(), 3);
-        let tree = service.goal_tree(goal, None, None).await.unwrap().1.items;
-        assert_eq!(tree[0].status, WorkStatus::Done);
-        assert_eq!(tree[0].implemented_by[0].name, "abc123");
-
-        assert!(matches!(
-            service.create_change(&draft).await,
-            Err(ServiceError::Conflict(_))
-        ));
-
-        let mut bad_file = draft.clone();
-        bad_file.commit = "def456".to_string();
-        bad_file.files = vec!["missing.rs".to_string()];
-        assert!(matches!(
-            service.create_change(&bad_file).await,
-            Err(ServiceError::UnprocessableEntity(message)) if message.contains("missing.rs")
-        ));
-
-        let mut missing_task = draft.clone();
-        missing_task.commit = "def456".to_string();
-        missing_task.tasks = vec![NodeSelector::Id(999_999)];
-        missing_task.files = vec![];
-        assert!(matches!(
-            service.create_change(&missing_task).await,
-            Err(ServiceError::EntityNotFound)
-        ));
-
-        let mut wrong_kind = draft.clone();
-        wrong_kind.commit = "def456".to_string();
-        wrong_kind.tasks = vec![NodeSelector::Id(goal)];
-        wrong_kind.files = vec![];
-        assert!(matches!(
-            service.create_change(&wrong_kind).await,
-            Err(ServiceError::UnprocessableEntity(message)) if message.contains("not a task")
-        ));
-
-        let mut empty = draft.clone();
-        empty.commit = "def456".to_string();
-        empty.tasks = vec![];
-        empty.files = vec![];
-        assert!(matches!(
-            service.create_change(&empty).await,
-            Err(ServiceError::UnprocessableEntity(message)) if message.contains("at least one")
-        ));
-
-        let changes = service
-            .list_nodes(&NodeFilter {
-                kind: Some("change".to_string()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(changes.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn work_views_do_not_enumerate_paths_in_a_diamond_dag() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let task_kind = seeded_kind(&service, "task").await;
-        let part_of = seeded_edge_type(&service, "part_of").await;
-
-        let mut previous: Vec<i64> = Vec::new();
-        for layer in 0..12 {
-            let mut current = Vec::new();
-            for lane in 0..2 {
-                let created = service
-                    .upsert_node(&node(task_kind, &format!("diamond {layer}-{lane}"), ""))
-                    .await
-                    .unwrap();
-                if layer == 0 {
-                    service
-                        .add_edge(&Edge {
-                            source: created.id,
-                            destination: goal,
-                            edge_type_id: part_of,
-                            created_at: String::new(),
-                        })
-                        .await
-                        .unwrap();
-                } else {
-                    for parent in &previous {
-                        service
-                            .add_edge(&Edge {
-                                source: created.id,
-                                destination: *parent,
-                                edge_type_id: part_of,
-                                created_at: String::new(),
-                            })
-                            .await
-                            .unwrap();
-                    }
-                }
-                current.push(created.id);
-            }
-            previous = current;
-        }
-
-        let started = std::time::Instant::now();
-        let page = service
-            .work_report(&WorkFilter::default(), false, None, None)
-            .await
-            .unwrap();
-        assert_eq!(page.total, 24);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-    }
-
-    #[tokio::test]
-    async fn work_views_terminate_on_a_part_of_cycle() {
-        let service = service().await;
-        service
-            .apply_pack(&PackDraft {
-                node_kinds: vec![],
-                edge_types: vec![PackEdgeType {
-                    name: "part_of".to_string(),
-                    description: None,
-                    resolves: None,
-                    single_outgoing: None,
-                    acyclic: Some(false),
-                    source_kinds: Some(vec!["task".to_string()]),
-                    destination_kinds: Some(vec!["task".to_string(), "goal".to_string()]),
-                }],
-            })
-            .await
-            .unwrap();
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let task_kind = seeded_kind(&service, "task").await;
-        let part_of = seeded_edge_type(&service, "part_of").await;
-        let first = service
-            .upsert_node(&node(task_kind, "cycle a", ""))
-            .await
-            .unwrap();
-        let second = service
-            .upsert_node(&node(task_kind, "cycle b", ""))
-            .await
-            .unwrap();
-        for (source, destination) in [
-            (first.id, goal),
-            (second.id, first.id),
-            (first.id, second.id),
-        ] {
-            service
-                .add_edge(&Edge {
-                    source,
-                    destination,
-                    edge_type_id: part_of,
-                    created_at: String::new(),
-                })
-                .await
-                .unwrap();
-        }
-
-        let page = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            service.work_report(&WorkFilter::default(), false, None, None),
-        )
-        .await
-        .expect("work view must terminate on a cycle")
-        .unwrap();
-        assert_eq!(page.total, 2);
-    }
-
-    #[tokio::test]
-    async fn changes_carry_properties_and_respect_strict_declarations() {
-        let service = service().await;
-        service
-            .apply_pack(&PackDraft {
-                node_kinds: vec![PackNodeKind {
-                    name: "change".to_string(),
-                    description: None,
-                    unique_name: None,
-                    strict_properties: Some(true),
-                    properties: Some(vec![property("author", "string", true)]),
-                }],
-                edge_types: vec![],
-            })
-            .await
-            .unwrap();
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let mut task = new_task("property task");
-        task.parent = Some(goal);
-        let task = service.create_task(&task).await.unwrap();
-
-        let draft = ChangeDraft {
-            commit: "withprops".to_string(),
-            title: "t".to_string(),
-            summary: String::new(),
-            tasks: vec![NodeSelector::Id(task.id)],
-            files: vec![],
-            properties: Some(serde_json::json!({"author": "ada"})),
-            tags: None,
-        };
-        let change = service.create_change(&draft).await.unwrap();
-        assert_eq!(
-            service.node_properties(change.id).await.unwrap(),
-            serde_json::json!({"author": "ada"})
-        );
-
-        let mut missing = draft.clone();
-        missing.commit = "noprops".to_string();
-        missing.properties = None;
-        assert!(matches!(
-            service.create_change(&missing).await,
-            Err(ServiceError::UnprocessableEntity(message)) if message.contains("author")
-        ));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_duplicate_changes_conflict_cleanly() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "memgraph-change-race-{}-{unique}.sqlite",
-            std::process::id()
-        ));
-        let service = file_service(&path).await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let mut task = new_task("race task");
-        task.parent = Some(goal);
-        let task = service.create_task(&task).await.unwrap();
-        let draft = ChangeDraft {
-            commit: "race123".to_string(),
-            title: "race".to_string(),
-            summary: String::new(),
-            tasks: vec![NodeSelector::Id(task.id)],
-            files: vec![],
-            properties: None,
-            tags: None,
-        };
-
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let service = service.clone();
-            let draft = draft.clone();
-            handles.push(tokio::spawn(
-                async move { service.create_change(&draft).await },
-            ));
-        }
-        let mut created = 0;
-        let mut conflicts = 0;
-        for handle in handles {
-            match handle.await.unwrap() {
-                Ok(_) => created += 1,
-                Err(ServiceError::Conflict(_)) => conflicts += 1,
-                Err(error) => panic!("unexpected error: {error:?}"),
-            }
-        }
-        assert_eq!((created, conflicts), (1, 3));
-
-        drop(service);
-        remove_sqlite(&path);
-    }
-
-    #[tokio::test]
     async fn nodes_by_ids_preserve_request_order_and_dedupe() {
         let service = service().await;
         let kind = seed_person(&service).await;
@@ -8214,127 +6220,6 @@ mod tests {
             service.nodes_by_ids(&too_many).await,
             Err(ServiceError::UnprocessableEntity(message)) if message.contains("at most 200")
         ));
-    }
-
-    #[tokio::test]
-    async fn queries_nodes_with_structural_predicates_and_projection() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let change_kind = seeded_kind(&service, "change").await;
-        let implements = seeded_edge_type(&service, "implements").await;
-
-        let mut done = new_task("done query task");
-        done.parent = Some(goal);
-        done.tags = Some(vec!["phase:p0".to_string()]);
-        done.properties = Some(serde_json::json!({"owner": "ada"}));
-        let done = service.create_task(&done).await.unwrap();
-        let mut pending = new_task("pending query task");
-        pending.parent = Some(goal);
-        pending.depends_on = vec![done.id];
-        let pending = service.create_task(&pending).await.unwrap();
-        let change = service
-            .upsert_node(&node(change_kind, "qchange", ""))
-            .await
-            .unwrap();
-        service
-            .add_edge(&Edge {
-                source: change.id,
-                destination: done.id,
-                edge_type_id: implements,
-                created_at: String::new(),
-            })
-            .await
-            .unwrap();
-
-        let unfinished = QueryRequest {
-            kind: Some("task".to_string()),
-            not_has_edge: Some(EdgeCondition {
-                edge_type: "implements".to_string(),
-                direction: QueryDirection::Incoming,
-            }),
-            ..Default::default()
-        };
-        let page = service.query(&unfinished).await.unwrap();
-        assert_eq!(page.total, 1);
-        assert_eq!(page.items[0]["id"], pending.id);
-        assert_eq!(
-            page.items[0]
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
-            vec!["id", "kind", "name"]
-        );
-
-        let finished = QueryRequest {
-            kind: Some("task".to_string()),
-            has_edge: Some(EdgeCondition {
-                edge_type: "implements".to_string(),
-                direction: QueryDirection::Incoming,
-            }),
-            fields: vec![
-                "id".to_string(),
-                "tags".to_string(),
-                "properties".to_string(),
-            ],
-            ..Default::default()
-        };
-        let page = service.query(&finished).await.unwrap();
-        assert_eq!(page.total, 1);
-        assert_eq!(page.items[0]["id"], done.id);
-        assert_eq!(page.items[0]["tags"], serde_json::json!(["phase:p0"]));
-        assert_eq!(
-            page.items[0]["properties"],
-            serde_json::json!({"owner": "ada"})
-        );
-
-        let within = QueryRequest {
-            kind: Some("task".to_string()),
-            reach: ReachFilter {
-                within: Some(goal),
-                via: None,
-                descend: None,
-            },
-            order: vec![QueryOrder {
-                field: "updated_at".to_string(),
-                direction: SortDirection::Desc,
-            }],
-            ..Default::default()
-        };
-        let page = service.query(&within).await.unwrap();
-        assert_eq!(page.total, 2);
-
-        let future = QueryRequest {
-            since: Some("9999-01-01T00:00:00.000Z".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(service.query(&future).await.unwrap().total, 0);
-
-        let mut paged = Vec::new();
-        for offset in 0..2 {
-            let page = service
-                .query(&QueryRequest {
-                    kind: Some("task".to_string()),
-                    order: vec![QueryOrder {
-                        field: "updated_at".to_string(),
-                        direction: SortDirection::Desc,
-                    }],
-                    fields: vec!["id".to_string()],
-                    limit: Some(1),
-                    offset: Some(offset),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            paged.extend(page.items.iter().map(|item| item["id"].clone()));
-        }
-        assert_eq!(paged.len(), 2);
-        assert_ne!(
-            paged[0], paged[1],
-            "tied timestamps must page deterministically"
-        );
     }
 
     #[tokio::test]
@@ -8500,10 +6385,7 @@ mod tests {
 
         let unknown_edge = service
             .query(&QueryRequest {
-                has_edge: Some(EdgeCondition {
-                    edge_type: "bogus".to_string(),
-                    direction: QueryDirection::Both,
-                }),
+                has_edge: Some(EdgeCondition::by_type("bogus", QueryDirection::Both)),
                 ..Default::default()
             })
             .await
@@ -8656,168 +6538,6 @@ mod tests {
             .unwrap();
         assert_eq!(updated.created_at, created.created_at);
         assert_ne!(updated.updated_at, created.updated_at);
-    }
-
-    #[tokio::test]
-    async fn task_patches_replace_wiring() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let file_kind = seeded_kind(&service, "file").await;
-        let file = service
-            .upsert_node(&node(file_kind, "src/lib.rs", ""))
-            .await
-            .unwrap();
-
-        let mut first = new_task("wiring first");
-        first.parent = Some(goal);
-        let first = service.create_task(&first).await.unwrap();
-        let mut second = new_task("wiring second");
-        second.parent = Some(goal);
-        let second = service.create_task(&second).await.unwrap();
-        let mut third = new_task("wiring third");
-        third.parent = Some(goal);
-        third.depends_on = vec![second.id];
-        third.affects = vec![file.id];
-        let third = service.create_task(&third).await.unwrap();
-
-        let patch = TaskPatch {
-            parent: Some(second.id),
-            depends_on: Some(vec![first.id]),
-            affects: Some(vec![]),
-            ..Default::default()
-        };
-        let updated = service.update_task(third.id, &patch).await.unwrap();
-        assert_eq!(updated.version, third.version + 1);
-
-        let parents = service
-            .neighbors(third.id, NeighborDirection::Outgoing, Some("part_of"))
-            .await
-            .unwrap();
-        assert_eq!(
-            parents
-                .iter()
-                .map(|neighbor| neighbor.node.id)
-                .collect::<Vec<_>>(),
-            vec![second.id]
-        );
-        let dependencies = service
-            .neighbors(third.id, NeighborDirection::Outgoing, Some("depends_on"))
-            .await
-            .unwrap();
-        assert_eq!(
-            dependencies
-                .iter()
-                .map(|neighbor| neighbor.node.id)
-                .collect::<Vec<_>>(),
-            vec![first.id]
-        );
-        let affected = service
-            .neighbors(third.id, NeighborDirection::Outgoing, Some("affects"))
-            .await
-            .unwrap();
-        assert!(affected.is_empty());
-
-        let cleared = TaskPatch {
-            depends_on: Some(vec![]),
-            ..Default::default()
-        };
-        service.update_task(third.id, &cleared).await.unwrap();
-        assert!(
-            service
-                .neighbors(third.id, NeighborDirection::Outgoing, Some("depends_on"))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        assert!(matches!(
-            service
-                .update_task_checked(third.id, &patch, third.version)
-                .await,
-            Err(ServiceError::PreconditionFailed(_))
-        ));
-
-        for invalid in [
-            TaskPatch {
-                parent: Some(file.id),
-                ..Default::default()
-            },
-            TaskPatch {
-                parent: Some(third.id),
-                ..Default::default()
-            },
-            TaskPatch {
-                depends_on: Some(vec![file.id]),
-                ..Default::default()
-            },
-            TaskPatch {
-                affects: Some(vec![first.id]),
-                ..Default::default()
-            },
-        ] {
-            assert!(matches!(
-                service.update_task(third.id, &invalid).await,
-                Err(ServiceError::UnprocessableEntity(_))
-            ));
-        }
-
-        let cycle = TaskPatch {
-            parent: Some(third.id),
-            ..Default::default()
-        };
-        assert!(matches!(
-            service.update_task(second.id, &cycle).await,
-            Err(ServiceError::UnprocessableEntity(_)) | Err(ServiceError::Conflict(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn task_upserts_can_omit_the_parent() {
-        let service = service().await;
-        let repo = seeded_repo(&service).await;
-        let goal = anchored_goal(&service, repo).await;
-        let mut task = new_task("parent optional");
-        task.parent = Some(goal);
-        let task = service.create_task(&task).await.unwrap();
-
-        let mut upsert = new_task("parent optional");
-        upsert.id = task.id;
-        upsert.description = "changed".to_string();
-        let updated = service.create_task(&upsert).await.unwrap();
-        assert_eq!(updated.description, "changed");
-        assert_eq!(
-            service
-                .neighbors(task.id, NeighborDirection::Outgoing, Some("part_of"))
-                .await
-                .unwrap()
-                .iter()
-                .map(|neighbor| neighbor.node.id)
-                .collect::<Vec<_>>(),
-            vec![goal]
-        );
-
-        let mut new_without_parent = new_task("no parent");
-        assert!(matches!(
-            service.create_task(&new_without_parent).await,
-            Err(ServiceError::UnprocessableEntity(message)) if message.contains("requires a parent")
-        ));
-        new_without_parent.id = 999_999;
-        assert!(matches!(
-            service.create_task(&new_without_parent).await,
-            Err(ServiceError::EntityNotFound)
-        ));
-        let goal_kind = seeded_kind(&service, "goal").await;
-        let goal_node = service
-            .upsert_node(&node(goal_kind, "not a task", ""))
-            .await
-            .unwrap();
-        let mut wrong_kind = new_task("not a task upsert");
-        wrong_kind.id = goal_node.id;
-        assert!(matches!(
-            service.create_task(&wrong_kind).await,
-            Err(ServiceError::UnprocessableEntity(message)) if message.contains("not a task")
-        ));
     }
 
     #[tokio::test]

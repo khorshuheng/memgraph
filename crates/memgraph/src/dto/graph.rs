@@ -4,16 +4,14 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::model::{
-    ChangeDraft, Edge as EdgeModel, EdgeCondition, EdgeFilter, EdgeRecord,
-    EdgeType as EdgeTypeModel, GraphExport, ImportConflict, ImportDraft, ImportEdge, ImportNode,
-    ImportRef, ImportReport, ImportStatus, Neighbor as NeighborModel,
+    Edge as EdgeModel, EdgeCondition, EdgeFilter, EdgeRecord, EdgeSetReport,
+    EdgeType as EdgeTypeModel, ExpandEdge, GraphExport, ImportConflict, ImportDraft, ImportEdge,
+    ImportNode, ImportRef, ImportReport, ImportStatus, Neighbor as NeighborModel,
     NeighborDirection as NeighborDirectionModel, Node as NodeModel, NodeFilter,
     NodeKind as NodeKindModel, NodeKindProperty, NodePatch, NodeSelector, PackDraft, PackEdgeType,
-    PackNodeKind, PackReport, Plan as PlanModel, PlanAnchorDraft, PlanDraft, PlanGoalDraft,
-    PlanTask as PlanTaskModel, PlanTaskDraft, QueryDirection, QueryOrder, QueryPage, QueryRequest,
-    QuerySelect, ReachFilter, RelationDirection as RelationDirectionModel,
-    SearchScope as SearchScopeModel, SortDirection, TaskDraft, TaskPatch, WorkFilter, WorkPage,
-    WorkTask,
+    PackNodeKind, PackReport, QueryDirection, QueryOrder, QueryPage, QueryRequest, QuerySelect,
+    ReachFilter, RelationDirection as RelationDirectionModel, SearchScope as SearchScopeModel,
+    SortDirection,
 };
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -500,6 +498,40 @@ pub struct NeighborParameters {
     pub edge_type: Option<String>,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(
+    description = "Replace every edge of one type on one side of a node with this set, in one \
+                   transaction. direction=outgoing rewrites the node's outgoing edges of that \
+                   type (neighbors are destinations), direction=incoming rewrites its incoming \
+                   ones (neighbors are sources); both is rejected. An empty list clears the set. \
+                   Edge-type contracts (kinds, single_outgoing, acyclic) are enforced, and a \
+                   failure rolls the whole set back. At most 200 neighbours per request, counted \
+                   after de-duplication."
+)]
+pub struct ReplaceEdgeSetParameters {
+    #[serde(default)]
+    pub direction: NeighborDirection,
+    pub neighbors: Vec<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EdgeSetResponse {
+    pub added: Vec<i64>,
+    pub removed: Vec<i64>,
+    pub kept: Vec<i64>,
+}
+
+impl From<EdgeSetReport> for EdgeSetResponse {
+    fn from(report: EdgeSetReport) -> Self {
+        EdgeSetResponse {
+            added: report.added,
+            removed: report.removed,
+            kept: report.kept,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct NeighborResponse {
     pub direction: String,
@@ -567,6 +599,7 @@ pub struct ListNodesParameters {
     pub within: Option<i64>,
     pub via: Option<String>,
     pub descend: Option<String>,
+    pub direction: Option<QueryDirectionParameters>,
     pub ids: Option<String>,
     pub properties: Option<String>,
     pub order: Option<String>,
@@ -681,6 +714,10 @@ impl From<ListNodesParameters> for NodeFilter {
                 within: params.within,
                 via: params.via,
                 descend: params.descend,
+                direction: params
+                    .direction
+                    .map(Into::into)
+                    .unwrap_or(QueryDirection::Incoming),
             },
             properties: serde_json::Map::new(),
         }
@@ -875,6 +912,7 @@ pub enum ImportConflictParameters {
     #[default]
     Update,
     Skip,
+    Error,
 }
 
 impl From<ImportConflictParameters> for ImportConflict {
@@ -882,6 +920,7 @@ impl From<ImportConflictParameters> for ImportConflict {
         match params {
             ImportConflictParameters::Update => ImportConflict::Update,
             ImportConflictParameters::Skip => ImportConflict::Skip,
+            ImportConflictParameters::Error => ImportConflict::Error,
         }
     }
 }
@@ -907,6 +946,7 @@ impl From<ImportNodeRefParameters> for ImportRef {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ImportNodeParameters {
     #[serde(default, rename = "ref")]
     pub reference: Option<String>,
@@ -940,6 +980,7 @@ impl From<ImportNodeParameters> for ImportNode {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ImportEdgeParameters {
     pub source: ImportNodeRefParameters,
     pub destination: ImportNodeRefParameters,
@@ -961,6 +1002,7 @@ impl From<ImportEdgeParameters> for ImportEdge {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 #[schema(
     description = "Batch import. Nodes are identified by (kind, name) unless an id is given: \
                    id targets that exact node, creating it if absent, and kind is immutable on \
@@ -1138,182 +1180,6 @@ pub struct ReplaceTagsParameters {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
-#[schema(
-    description = "A task created under a parent. Supplying id upserts that node and \
-                   replaces its name, description and content; omitted tags leave existing \
-                   tags unchanged, an empty list clears them. Tags are trimmed, lowercased \
-                   and deduplicated; blank tags and more than 64 tags are rejected."
-)]
-pub struct CreateTaskParameters {
-    pub id: Option<i64>,
-    pub name: String,
-    pub description: String,
-    pub content: String,
-    pub parent: Option<i64>,
-    #[serde(default)]
-    pub depends_on: Vec<i64>,
-    #[serde(default)]
-    pub affects: Vec<i64>,
-    #[serde(default)]
-    pub properties: Option<serde_json::Value>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-}
-
-impl From<CreateTaskParameters> for TaskDraft {
-    fn from(params: CreateTaskParameters) -> Self {
-        TaskDraft {
-            id: params.id.unwrap_or(0),
-            name: params.name,
-            description: params.description,
-            content: params.content,
-            parent: params.parent,
-            depends_on: params.depends_on,
-            affects: params.affects,
-            properties: params.properties,
-            tags: params.tags,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct CreatePlanParameters {
-    pub goal: Option<CreatePlanGoalParameters>,
-    pub goal_id: Option<i64>,
-    pub anchor: Option<PlanAnchorParameters>,
-    #[serde(default)]
-    pub tasks: Vec<CreatePlanTaskParameters>,
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct PlanAnchorParameters {
-    pub node_id: i64,
-    pub edge_type: String,
-}
-
-impl From<PlanAnchorParameters> for PlanAnchorDraft {
-    fn from(params: PlanAnchorParameters) -> Self {
-        PlanAnchorDraft {
-            node_id: params.node_id,
-            edge_type: params.edge_type,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-#[schema(
-    description = "A plan goal. Omitted tags leave existing tags unchanged on an id upsert; \
-                   an empty list clears them. Tags are trimmed, lowercased and deduplicated; \
-                   blank tags and more than 64 tags are rejected."
-)]
-pub struct CreatePlanGoalParameters {
-    pub id: Option<i64>,
-    pub name: String,
-    pub description: String,
-    pub content: String,
-    #[serde(default)]
-    pub properties: Option<serde_json::Value>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-#[schema(
-    description = "A plan task. Supplying id upserts that node and replaces its name, \
-                   description and content; omitted tags leave existing tags unchanged, an \
-                   empty list clears them. Tags are trimmed, lowercased and deduplicated; \
-                   blank tags and more than 64 tags are rejected."
-)]
-pub struct CreatePlanTaskParameters {
-    pub id: Option<i64>,
-    pub key: String,
-    pub name: String,
-    pub description: String,
-    pub content: String,
-    pub parent: Option<String>,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    #[serde(default)]
-    pub affects: Vec<i64>,
-    #[serde(default)]
-    pub properties: Option<serde_json::Value>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-}
-
-impl From<CreatePlanParameters> for PlanDraft {
-    fn from(params: CreatePlanParameters) -> Self {
-        PlanDraft {
-            goal: params.goal.map(Into::into),
-            goal_id: params.goal_id,
-            anchor: params.anchor.map(Into::into),
-            tasks: params.tasks.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<CreatePlanGoalParameters> for PlanGoalDraft {
-    fn from(params: CreatePlanGoalParameters) -> Self {
-        PlanGoalDraft {
-            id: params.id.unwrap_or(0),
-            name: params.name,
-            description: params.description,
-            content: params.content,
-            properties: params.properties,
-            tags: params.tags,
-        }
-    }
-}
-
-impl From<CreatePlanTaskParameters> for PlanTaskDraft {
-    fn from(params: CreatePlanTaskParameters) -> Self {
-        PlanTaskDraft {
-            id: params.id.unwrap_or(0),
-            key: params.key,
-            name: params.name,
-            description: params.description,
-            content: params.content,
-            parent: params.parent,
-            depends_on: params.depends_on,
-            affects: params.affects,
-            properties: params.properties,
-            tags: params.tags,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct PlanTaskResponse {
-    pub key: String,
-    pub node: NodeResponse,
-}
-
-impl From<PlanTaskModel> for PlanTaskResponse {
-    fn from(task: PlanTaskModel) -> Self {
-        PlanTaskResponse {
-            key: task.key,
-            node: task.node.into(),
-        }
-    }
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct PlanResponse {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub goal: Option<NodeResponse>,
-    pub tasks: Vec<PlanTaskResponse>,
-}
-
-impl From<PlanModel> for PlanResponse {
-    fn from(plan: PlanModel) -> Self {
-        PlanResponse {
-            goal: plan.goal.map(Into::into),
-            tasks: plan.tasks.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 #[schema(
     description = "Partial node update. Only name, description, content and tags are \
@@ -1336,206 +1202,6 @@ impl From<UpdateNodeParameters> for NodePatch {
             content: params.content,
             tags: params.tags,
             properties: params.properties,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-#[schema(
-    description = "A task patch. Omitted tags leave the current tags unchanged; an empty \
-                   list clears them. Tags are trimmed, lowercased and deduplicated; blank \
-                   tags and more than 64 tags are rejected. parent moves the task \
-                   under one new part_of parent; depends_on and affects replace the \
-                   whole edge set when supplied and clear it when empty."
-)]
-pub struct UpdateTaskParameters {
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub content: Option<String>,
-    #[serde(default)]
-    pub properties: Option<serde_json::Value>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-    #[serde(default)]
-    pub parent: Option<i64>,
-    #[serde(default)]
-    pub depends_on: Option<Vec<i64>>,
-    #[serde(default)]
-    pub affects: Option<Vec<i64>>,
-}
-
-impl From<UpdateTaskParameters> for TaskPatch {
-    fn from(params: UpdateTaskParameters) -> Self {
-        TaskPatch {
-            name: params.name,
-            description: params.description,
-            content: params.content,
-            properties: params.properties,
-            tags: params.tags,
-            parent: params.parent,
-            depends_on: params.depends_on,
-            affects: params.affects,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, IntoParams)]
-#[serde(deny_unknown_fields)]
-#[into_params(parameter_in = Query)]
-pub struct WorkParameters {
-    pub goal: Option<i64>,
-    pub repo: Option<i64>,
-    pub fields: Option<String>,
-    pub limit: Option<i64>,
-    pub offset: Option<i64>,
-}
-
-impl From<WorkParameters> for WorkFilter {
-    fn from(params: WorkParameters) -> Self {
-        WorkFilter {
-            goal: params.goal,
-            repo: params.repo,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, IntoParams)]
-#[serde(deny_unknown_fields)]
-#[into_params(parameter_in = Query)]
-pub struct PageParameters {
-    pub fields: Option<String>,
-    pub limit: Option<i64>,
-    pub offset: Option<i64>,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct WorkRefResponse {
-    pub id: i64,
-    pub name: String,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct WorkDependencyResponse {
-    pub id: i64,
-    pub name: String,
-    pub done: bool,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-#[schema(
-    description = "An unfinished task: pending when its dependencies are met, blocked when a \
-                   depends_on target is not done."
-)]
-pub struct WorkTaskResponse {
-    pub id: i64,
-    pub name: String,
-    pub status: String,
-    pub updated_at: String,
-    pub goal: Option<WorkRefResponse>,
-    pub depends_on: Vec<WorkDependencyResponse>,
-    pub implemented_by: Vec<WorkRefResponse>,
-}
-
-impl From<WorkTask> for WorkTaskResponse {
-    fn from(task: WorkTask) -> Self {
-        WorkTaskResponse {
-            id: task.id,
-            name: task.name,
-            status: task.status.as_str().to_string(),
-            updated_at: task.updated_at,
-            goal: task
-                .goal_id
-                .zip(task.goal_name)
-                .map(|(id, name)| WorkRefResponse { id, name }),
-            depends_on: task
-                .depends_on
-                .into_iter()
-                .map(|dependency| WorkDependencyResponse {
-                    id: dependency.id,
-                    name: dependency.name,
-                    done: dependency.done,
-                })
-                .collect(),
-            implemented_by: task
-                .implemented_by
-                .into_iter()
-                .map(|implementation| WorkRefResponse {
-                    id: implementation.id,
-                    name: implementation.name,
-                })
-                .collect(),
-        }
-    }
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct WorkListResponse {
-    #[schema(value_type = Vec<Object>)]
-    pub items: Vec<serde_json::Value>,
-    pub total: i64,
-    pub limit: i64,
-    pub offset: i64,
-}
-
-impl From<WorkPage> for WorkListResponse {
-    fn from(page: WorkPage) -> Self {
-        WorkListResponse {
-            items: page
-                .items
-                .into_iter()
-                .map(|task| serde_json::to_value(WorkTaskResponse::from(task)).unwrap_or_default())
-                .collect(),
-            total: page.total,
-            limit: page.limit,
-            offset: page.offset,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct GoalTreeResponse {
-    pub goal: NodeResponse,
-    #[schema(value_type = Vec<Object>)]
-    pub tasks: Vec<serde_json::Value>,
-    pub total: i64,
-    pub limit: i64,
-    pub offset: i64,
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-#[schema(
-    description = "A landed change. Creates the change node plus its implements (task) and \
-                   modifies (file) edges in one transaction. Task refs are ids; file refs are \
-                   repo-relative natural-key names. Properties are validated against the change \
-                   kind's declarations. Tags are trimmed, lowercased and deduplicated; blank \
-                   tags and more than 64 tags are rejected."
-)]
-pub struct CreateChangeParameters {
-    pub commit: String,
-    pub title: String,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    #[schema(value_type = Vec<Object>)]
-    pub tasks: Vec<NodeSelectorParameters>,
-    #[serde(default)]
-    pub files: Vec<String>,
-    #[serde(default)]
-    pub properties: Option<serde_json::Value>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-}
-
-impl From<CreateChangeParameters> for ChangeDraft {
-    fn from(params: CreateChangeParameters) -> Self {
-        ChangeDraft {
-            commit: params.commit,
-            title: params.title,
-            summary: params.summary,
-            tasks: params.tasks.into_iter().map(Into::into).collect(),
-            files: params.files,
-            properties: params.properties,
-            tags: params.tags,
         }
     }
 }
@@ -1596,20 +1262,69 @@ impl From<SortDirectionParameters> for SortDirection {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(
+    description = "An edge predicate: matches nodes with an edge of edge_type (or any edge \
+                   type flagged resolves) in direction. `and` applies to the node at the far \
+                   end of that edge and may set negate to require its absence, which is how \
+                   \"blocked\" is expressed: a depends_on edge whose target has no incoming \
+                   resolving edge. `and` nests one level; negate is only valid inside `and`."
+)]
 pub struct EdgeConditionParameters {
-    pub edge_type: String,
+    #[serde(default)]
+    pub edge_type: Option<String>,
+    #[serde(default)]
+    pub resolves: bool,
     #[serde(default)]
     pub direction: QueryDirectionParameters,
+    #[serde(default)]
+    pub negate: bool,
+    #[serde(default)]
+    #[schema(no_recursion)]
+    pub and: Option<Box<EdgeConditionParameters>>,
+}
+
+impl From<EdgeConditionParameters> for EdgeCondition {
+    fn from(params: EdgeConditionParameters) -> Self {
+        EdgeCondition {
+            edge_type: params.edge_type,
+            resolves: params.resolves,
+            direction: params.direction.into(),
+            negate: params.negate,
+            and: params.and.map(|nested| Box::new((*nested).into())),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct QueryOrderParameters {
     pub field: String,
     #[serde(default)]
     pub direction: SortDirectionParameters,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(
+    description = "Attach the edges of one type around each result node, so a work list comes \
+                   back in one call instead of one neighbours request per row. direction is \
+                   relative to the result node (both resolves each edge from the side the row \
+                   is on). At most 8 groups per query; each row keeps at most 50 expanded edges \
+                   and a response at most 1000, with the clipped count reported per row as \
+                   edges_dropped. edge_properties echoes the edge's own JSON properties."
+)]
+pub struct ExpandParameters {
+    #[serde(default)]
+    pub edge_type: Option<String>,
+    #[serde(default)]
+    pub resolves: bool,
+    #[serde(default)]
+    pub direction: QueryDirectionParameters,
+}
+
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct QueryWhereParameters {
     pub kind: Option<String>,
     pub name: Option<String>,
@@ -1623,6 +1338,7 @@ pub struct QueryWhereParameters {
     pub within: Option<i64>,
     pub via: Option<String>,
     pub descend: Option<String>,
+    pub direction: Option<QueryDirectionParameters>,
     pub edge_type: Option<String>,
     pub source: Option<i64>,
     pub destination: Option<i64>,
@@ -1630,13 +1346,16 @@ pub struct QueryWhereParameters {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 #[schema(
     description = "A read-only query. select=nodes supports kind, name, name_contains, tags, \
-                   properties, has_edge, not_has_edge, within/via/descend and since; \
+                   properties, has_edge, not_has_edge and within/via/descend/direction; \
                    select=edges supports edge_type, source, destination and since. since accepts \
-                   YYYY-MM-DD or an RFC 3339 timestamp. within walks every edge type in both \
-                   directions from the node unless via is set, then descends via descend \
-                   (default part_of)."
+                   YYYY-MM-DD or an RFC 3339 timestamp. Unknown keys are rejected. \
+                   within seeds at the node itself plus its immediate neighbours (only the ones \
+                   reachable by via when set), then walks descend in direction (incoming = \
+                   towards the edge source, outgoing = towards the destination, both = either) \
+                   and requires descend; pass descend=none to stop after the seed hop."
 )]
 pub struct QueryParameters {
     #[serde(default)]
@@ -1649,6 +1368,8 @@ pub struct QueryParameters {
     pub offset: Option<i64>,
     #[serde(default)]
     pub fields: Vec<String>,
+    #[serde(default)]
+    pub expand: Vec<ExpandParameters>,
 }
 
 impl From<QueryParameters> for QueryRequest {
@@ -1661,18 +1382,16 @@ impl From<QueryParameters> for QueryRequest {
             name_contains: filter.name_contains,
             tags: filter.tags,
             properties: filter.properties.unwrap_or_default(),
-            has_edge: filter.has_edge.map(|condition| EdgeCondition {
-                edge_type: condition.edge_type,
-                direction: condition.direction.into(),
-            }),
-            not_has_edge: filter.not_has_edge.map(|condition| EdgeCondition {
-                edge_type: condition.edge_type,
-                direction: condition.direction.into(),
-            }),
+            has_edge: filter.has_edge.map(Into::into),
+            not_has_edge: filter.not_has_edge.map(Into::into),
             reach: ReachFilter {
                 within: filter.within,
                 via: filter.via,
                 descend: filter.descend,
+                direction: filter
+                    .direction
+                    .map(Into::into)
+                    .unwrap_or(QueryDirection::Incoming),
             },
             edge_type: filter.edge_type,
             source: filter.source,
@@ -1689,6 +1408,15 @@ impl From<QueryParameters> for QueryRequest {
             limit: params.limit,
             offset: params.offset,
             fields: params.fields,
+            expand: params
+                .expand
+                .into_iter()
+                .map(|entry| ExpandEdge {
+                    direction: entry.direction.into(),
+                    edge_type: entry.edge_type,
+                    resolves: entry.resolves,
+                })
+                .collect(),
         }
     }
 }
@@ -1767,29 +1495,6 @@ impl FillNames for SearchResponse {
         for item in &mut self.items {
             item.fill_names(kinds, edge_types);
         }
-    }
-}
-
-impl FillNames for PlanTaskResponse {
-    fn fill_names(&mut self, kinds: &HashMap<i64, String>, edge_types: &HashMap<i64, String>) {
-        self.node.fill_names(kinds, edge_types);
-    }
-}
-
-impl FillNames for PlanResponse {
-    fn fill_names(&mut self, kinds: &HashMap<i64, String>, edge_types: &HashMap<i64, String>) {
-        if let Some(goal) = &mut self.goal {
-            goal.fill_names(kinds, edge_types);
-        }
-        for task in &mut self.tasks {
-            task.fill_names(kinds, edge_types);
-        }
-    }
-}
-
-impl FillNames for GoalTreeResponse {
-    fn fill_names(&mut self, kinds: &HashMap<i64, String>, edge_types: &HashMap<i64, String>) {
-        self.goal.fill_names(kinds, edge_types);
     }
 }
 

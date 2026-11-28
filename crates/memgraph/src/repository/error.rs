@@ -25,6 +25,8 @@ pub enum RepositoryError {
     LimitExceeded(String),
     #[error("precondition failed: {0}")]
     PreconditionFailed(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 impl From<sqlx::Error> for RepositoryError {

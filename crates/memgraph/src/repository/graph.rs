@@ -5,14 +5,14 @@ use sqlx::sqlite::Sqlite;
 use sqlx::{FromRow, QueryBuilder, Row, SqliteConnection, SqlitePool};
 
 use crate::model::{
-    Edge, EdgeCondition, EdgeFilter, EdgeRecord, EdgeType, EdgeTypeUsage, GraphExport,
-    GraphExportEdge, GraphExportNode, ImportConflict, ImportDraft, ImportEdgeResult,
-    ImportNodeResult, ImportRef, ImportReport, ImportStatus, IsolatedNode, KindUsage, Neighbor,
-    NeighborDirection, Node, NodeFilter, NodeKind, NodeKindProperty, NodePatch, NodeRef, PackDraft,
-    PackEdgeType, PackItem, PackNodeKind, PackProperty, PackReport, PackStatus, PendingEdge,
-    PendingNode, PropertyType, QueryDirection, QueryRequest, ReachFilter, RelationDirection,
-    SearchHit, SearchPage, SearchScope, SortDirection, TagUsage, WorkFilter, encode_kind_list,
-    split_kind_list, validate_declared_properties,
+    Edge, EdgeCondition, EdgeFilter, EdgeRecord, EdgeSetReport, EdgeType, EdgeTypeUsage,
+    ExpandEdge, ExpandedEdge, GraphExport, GraphExportEdge, GraphExportNode, ImportConflict,
+    ImportDraft, ImportEdgeResult, ImportNodeResult, ImportRef, ImportReport, ImportStatus,
+    IsolatedNode, KindUsage, Neighbor, NeighborDirection, Node, NodeFilter, NodeKind,
+    NodeKindProperty, NodePatch, NodeRef, PackDraft, PackEdgeType, PackItem, PackNodeKind,
+    PackProperty, PackReport, PackStatus, PendingEdge, PendingNode, PropertyType, QueryDirection,
+    QueryRequest, ReachFilter, RelationDirection, SearchHit, SearchPage, SearchScope,
+    SortDirection, TagUsage, encode_kind_list, split_kind_list, validate_declared_properties,
 };
 
 use super::error::RepositoryError;
@@ -42,19 +42,6 @@ const INCOMING_NEIGHBORS: &str = "SELECT e.source, e.destination, e.edge_type_id
     WHERE e.destination = ? \
       AND (? IS NULL OR e.edge_type_id = (SELECT id FROM edge_type WHERE name = ?)) \
     ORDER BY e.edge_type_id, e.source";
-const ANCHORED_CTE: &str = "WITH RECURSIVE anchored(id) AS ( \
-    SELECT e.source FROM edge e \
-      WHERE e.edge_type_id = (SELECT id FROM edge_type WHERE name = 'belongs_to') \
-    UNION \
-    SELECT e.source FROM edge e JOIN anchored a ON e.destination = a.id \
-      WHERE e.edge_type_id = (SELECT id FROM edge_type WHERE name = 'part_of') \
-  ) ";
-const ANCESTRY_CTE: &str = "WITH RECURSIVE ancestry(id) AS ( \
-    SELECT ? \
-    UNION \
-    SELECT e.destination FROM edge e JOIN ancestry a ON e.source = a.id \
-      WHERE e.edge_type_id = (SELECT id FROM edge_type WHERE name = 'part_of') \
-  ) ";
 
 fn scope_clause(scope: SearchScope) -> &'static str {
     match scope {
@@ -77,39 +64,13 @@ pub struct NodeAccessRecord {
 }
 
 #[derive(Debug, Clone, FromRow)]
-pub struct WorkTaskRow {
-    pub id: i64,
-    pub name: String,
-    pub updated_at: String,
-    pub done: bool,
-    pub blocked: bool,
-    pub goal_id: Option<i64>,
-    pub goal_name: Option<String>,
-}
-
-#[derive(Debug, Clone, FromRow)]
-pub struct WorkDependencyRow {
-    pub task_id: i64,
-    pub dependency_id: i64,
-    pub dependency_name: String,
-    pub done: bool,
-}
-
-#[derive(Debug, Clone, FromRow)]
-pub struct WorkImplementationRow {
-    pub task_id: i64,
-    pub change_id: i64,
-    pub change_name: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct WorkSnapshot {
-    pub rows: Vec<WorkTaskRow>,
-    pub dependencies: Vec<WorkDependencyRow>,
-    pub implementations: Vec<WorkImplementationRow>,
-    pub total: i64,
-    pub limit: i64,
-    pub offset: i64,
+struct ExpandedEdgeRow {
+    node_id: i64,
+    edge_type: String,
+    edge_properties: String,
+    other_id: i64,
+    other_kind: String,
+    other_name: String,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -139,6 +100,8 @@ pub struct NodeQuerySnapshot {
     pub rows: Vec<QueryNodeRow>,
     pub tags: HashMap<i64, Vec<String>>,
     pub properties: HashMap<i64, String>,
+    pub expanded: Vec<ExpandedEdge>,
+    pub dropped: HashMap<i64, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,16 +135,6 @@ pub trait GraphRepository: Send + Sync {
         patch: &NodePatch,
         expected_version: Option<i64>,
     ) -> Result<(Node, Vec<String>), RepositoryError>;
-    async fn update_task(
-        &self,
-        node_id: i64,
-        patch: &NodePatch,
-        parent: Option<i64>,
-        depends_on: Option<&[i64]>,
-        affects: Option<&[i64]>,
-        expected_version: Option<i64>,
-    ) -> Result<(Node, Vec<String>), RepositoryError>;
-
     async fn upsert_node(&self, node: &Node) -> Result<Node, RepositoryError>;
     async fn upsert_node_with_tags(
         &self,
@@ -270,15 +223,6 @@ pub trait GraphRepository: Send + Sync {
         body: &[u8],
     ) -> Result<(), RepositoryError>;
     async fn idempotency_abort(&self, key: &str) -> Result<(), RepositoryError>;
-    async fn work_snapshot(
-        &self,
-        filter: &WorkFilter,
-        only_ready: bool,
-        include_done: bool,
-        limit: i64,
-        offset: i64,
-    ) -> Result<WorkSnapshot, RepositoryError>;
-
     async fn add_edge(&self, edge: &Edge) -> Result<(), RepositoryError>;
     async fn add_edge_with_properties(
         &self,
@@ -312,14 +256,18 @@ pub trait GraphRepository: Send + Sync {
     async fn edge_type_usage(&self) -> Result<Vec<EdgeTypeUsage>, RepositoryError>;
     async fn isolated_node_count(&self) -> Result<i64, RepositoryError>;
     async fn isolated_nodes(&self, limit: i64) -> Result<Vec<IsolatedNode>, RepositoryError>;
-    async fn is_anchored(&self, node_id: i64) -> Result<bool, RepositoryError>;
     async fn outgoing_edge_targets(
         &self,
         source: i64,
         edge_type_id: i64,
     ) -> Result<Vec<i64>, RepositoryError>;
-    async fn unanchored_work_count(&self) -> Result<i64, RepositoryError>;
-    async fn unanchored_work(&self, limit: i64) -> Result<Vec<IsolatedNode>, RepositoryError>;
+    async fn replace_edge_set(
+        &self,
+        node_id: i64,
+        edge_type_id: i64,
+        outgoing: bool,
+        neighbors: &[i64],
+    ) -> Result<EdgeSetReport, RepositoryError>;
 }
 
 #[derive(Clone)]
@@ -358,37 +306,27 @@ impl SqliteGraphRepository {
         }
     }
 
-    async fn update_task_once(
+    async fn replace_edge_set_once(
         &self,
         node_id: i64,
-        patch: &NodePatch,
-        parent: Option<i64>,
-        depends_on: Option<&[i64]>,
-        affects: Option<&[i64]>,
-        expected_version: Option<i64>,
-    ) -> Result<(Node, Vec<String>), RepositoryError> {
+        edge_type_id: i64,
+        outgoing: bool,
+        neighbors: &[i64],
+    ) -> Result<EdgeSetReport, RepositoryError> {
         let mut connection = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE")
             .execute(&mut *connection)
             .await
             .map_err(RepositoryError::from)?;
-        match update_task_items(
-            &mut connection,
-            node_id,
-            patch,
-            parent,
-            depends_on,
-            affects,
-            expected_version,
-        )
-        .await
+        match replace_edge_set_items(&mut connection, node_id, edge_type_id, outgoing, neighbors)
+            .await
         {
-            Ok(result) => {
+            Ok(report) => {
                 if let Err(error) = sqlx::query("COMMIT").execute(&mut *connection).await {
                     let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
                     return Err(RepositoryError::from(error));
                 }
-                Ok(result)
+                Ok(report)
             }
             Err(error) => {
                 let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
@@ -594,41 +532,6 @@ impl GraphRepository for SqliteGraphRepository {
             attempt += 1;
             match self
                 .update_node_once(node_id, patch, expected_version)
-                .await
-            {
-                Ok(result) => return Ok(result),
-                Err(RepositoryError::Busy(error)) => {
-                    if attempt >= 3 {
-                        return Err(RepositoryError::Busy(error));
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * attempt)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    async fn update_task(
-        &self,
-        node_id: i64,
-        patch: &NodePatch,
-        parent: Option<i64>,
-        depends_on: Option<&[i64]>,
-        affects: Option<&[i64]>,
-        expected_version: Option<i64>,
-    ) -> Result<(Node, Vec<String>), RepositoryError> {
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            match self
-                .update_task_once(
-                    node_id,
-                    patch,
-                    parent,
-                    depends_on,
-                    affects,
-                    expected_version,
-                )
                 .await
             {
                 Ok(result) => return Ok(result),
@@ -1104,43 +1007,6 @@ impl GraphRepository for SqliteGraphRepository {
         Ok(rows)
     }
 
-    async fn work_snapshot(
-        &self,
-        filter: &WorkFilter,
-        only_ready: bool,
-        include_done: bool,
-        limit: i64,
-        offset: i64,
-    ) -> Result<WorkSnapshot, RepositoryError> {
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN")
-            .execute(&mut *connection)
-            .await
-            .map_err(RepositoryError::from)?;
-        match work_snapshot_items(
-            &mut connection,
-            filter,
-            only_ready,
-            include_done,
-            limit,
-            offset,
-        )
-        .await
-        {
-            Ok(snapshot) => {
-                if let Err(error) = sqlx::query("COMMIT").execute(&mut *connection).await {
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                    return Err(RepositoryError::from(error));
-                }
-                Ok(snapshot)
-            }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                Err(error)
-            }
-        }
-    }
-
     async fn nodes_snapshot(&self, ids: &[i64]) -> Result<NodeBatchSnapshot, RepositoryError> {
         if ids.is_empty() {
             return Ok(NodeBatchSnapshot {
@@ -1468,16 +1334,30 @@ impl GraphRepository for SqliteGraphRepository {
         Ok(rows)
     }
 
-    async fn is_anchored(&self, node_id: i64) -> Result<bool, RepositoryError> {
-        let sql = format!(
-            "{ANCESTRY_CTE}SELECT EXISTS(SELECT 1 FROM ancestry a JOIN edge b ON b.source = a.id \
-             WHERE b.edge_type_id = (SELECT id FROM edge_type WHERE name = 'belongs_to'))"
-        );
-        let anchored = sqlx::query_scalar::<_, bool>(&sql)
-            .bind(node_id)
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(anchored)
+    async fn replace_edge_set(
+        &self,
+        node_id: i64,
+        edge_type_id: i64,
+        outgoing: bool,
+        neighbors: &[i64],
+    ) -> Result<EdgeSetReport, RepositoryError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self
+                .replace_edge_set_once(node_id, edge_type_id, outgoing, neighbors)
+                .await
+            {
+                Ok(report) => return Ok(report),
+                Err(RepositoryError::Busy(error)) => {
+                    if attempt >= 3 {
+                        return Err(RepositoryError::Busy(error));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * attempt)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     async fn outgoing_edge_targets(
@@ -1492,31 +1372,6 @@ impl GraphRepository for SqliteGraphRepository {
         .bind(edge_type_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows)
-    }
-
-    async fn unanchored_work_count(&self) -> Result<i64, RepositoryError> {
-        let sql = format!(
-            "{ANCHORED_CTE}SELECT count(*) FROM node n JOIN node_kind k ON k.id = n.kind_id \
-             WHERE k.name IN ('task', 'goal') AND n.id NOT IN (SELECT id FROM anchored)"
-        );
-        let count = sqlx::query_scalar::<_, i64>(&sql)
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(count)
-    }
-
-    async fn unanchored_work(&self, limit: i64) -> Result<Vec<IsolatedNode>, RepositoryError> {
-        let sql = format!(
-            "{ANCHORED_CTE}SELECT n.id, k.name AS kind, n.name FROM node n \
-             JOIN node_kind k ON k.id = n.kind_id \
-             WHERE k.name IN ('task', 'goal') AND n.id NOT IN (SELECT id FROM anchored) \
-             ORDER BY n.id LIMIT ?"
-        );
-        let rows = sqlx::query_as::<_, IsolatedNode>(&sql)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
         Ok(rows)
     }
 }
@@ -2265,6 +2120,12 @@ async fn import_node(
             })
         }
         Some((id, existing_kind, existing_name, description, content, properties)) => {
+            if conflict == ImportConflict::Error {
+                return Err(RepositoryError::Conflict(format!(
+                    "node ({}, {}) already exists with id {id}; on_conflict=error refuses to update it",
+                    node.kind, node.name
+                )));
+            }
             if conflict == ImportConflict::Skip {
                 return Ok(ImportNodeResult {
                     reference: node.reference.clone(),
@@ -2452,90 +2313,6 @@ async fn node_kind_name(
     .fetch_optional(&mut *connection)
     .await?;
     name.ok_or_else(|| RepositoryError::ContractViolation(format!("node {node_id} does not exist")))
-}
-
-async fn update_task_items(
-    connection: &mut SqliteConnection,
-    node_id: i64,
-    patch: &NodePatch,
-    parent: Option<i64>,
-    depends_on: Option<&[i64]>,
-    affects: Option<&[i64]>,
-    expected_version: Option<i64>,
-) -> Result<(Node, Vec<String>), RepositoryError> {
-    let before_version = sqlx::query_scalar::<_, i64>("SELECT version FROM node WHERE id = ?")
-        .bind(node_id)
-        .fetch_optional(&mut *connection)
-        .await?;
-    let (mut node, tags) = update_node_items(connection, node_id, patch, expected_version).await?;
-    let fields_changed = before_version.is_some_and(|version| node.version != version);
-    let mut wiring_changed = false;
-    if let Some(parent) = parent {
-        wiring_changed |= replace_edge_set(connection, node_id, "part_of", &[parent]).await?;
-    }
-    if let Some(targets) = depends_on {
-        wiring_changed |= replace_edge_set(connection, node_id, "depends_on", targets).await?;
-    }
-    if let Some(targets) = affects {
-        wiring_changed |= replace_edge_set(connection, node_id, "affects", targets).await?;
-    }
-    if wiring_changed && !fields_changed {
-        node = sqlx::query_as::<_, Node>(&format!(
-            "UPDATE node SET version = version + 1, \
-             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-             WHERE id = ? RETURNING {NODE_COLUMNS}"
-        ))
-        .bind(node_id)
-        .fetch_one(&mut *connection)
-        .await?;
-    }
-    Ok((node, tags))
-}
-
-async fn replace_edge_set(
-    connection: &mut SqliteConnection,
-    source: i64,
-    edge_type_name: &str,
-    targets: &[i64],
-) -> Result<bool, RepositoryError> {
-    let edge_type_id = sqlx::query_scalar::<_, i64>("SELECT id FROM edge_type WHERE name = ?")
-        .bind(edge_type_name)
-        .fetch_optional(&mut *connection)
-        .await?
-        .ok_or_else(|| {
-            RepositoryError::ContractViolation(format!(
-                "edge type '{edge_type_name}' is not defined"
-            ))
-        })?;
-    let current: Vec<i64> = sqlx::query_scalar::<_, i64>(
-        "SELECT destination FROM edge WHERE source = ? AND edge_type_id = ?",
-    )
-    .bind(source)
-    .bind(edge_type_id)
-    .fetch_all(&mut *connection)
-    .await?;
-    let current: HashSet<i64> = current.into_iter().collect();
-    let desired: HashSet<i64> = targets.iter().copied().collect();
-    if current == desired {
-        return Ok(false);
-    }
-    for destination in current.difference(&desired) {
-        sqlx::query("DELETE FROM edge WHERE source = ? AND destination = ? AND edge_type_id = ?")
-            .bind(source)
-            .bind(*destination)
-            .bind(edge_type_id)
-            .execute(&mut *connection)
-            .await?;
-    }
-    for destination in desired.difference(&current) {
-        sqlx::query("INSERT INTO edge (source, destination, edge_type_id) VALUES (?, ?, ?)")
-            .bind(source)
-            .bind(*destination)
-            .bind(edge_type_id)
-            .execute(&mut *connection)
-            .await?;
-    }
-    Ok(true)
 }
 
 async fn update_node_items(
@@ -2783,144 +2560,6 @@ async fn insert_nodes_with_edges_items(
     Ok(created)
 }
 
-async fn work_snapshot_items(
-    connection: &mut SqliteConnection,
-    filter: &WorkFilter,
-    only_ready: bool,
-    include_done: bool,
-    limit: i64,
-    offset: i64,
-) -> Result<WorkSnapshot, RepositoryError> {
-    let rows = work_task_rows(connection, filter).await?;
-    let rows: Vec<WorkTaskRow> = rows
-        .into_iter()
-        .filter(|row| (include_done || !row.done) && (!only_ready || !row.blocked))
-        .collect();
-    let total = rows.len() as i64;
-    let offset = offset.max(0) as usize;
-    let limit = limit.max(0) as usize;
-    let page: Vec<WorkTaskRow> = rows.into_iter().skip(offset).take(limit).collect();
-    let ids: Vec<i64> = page.iter().map(|row| row.id).collect();
-    let dependencies = work_dependency_rows(connection, &ids).await?;
-    let implementations = work_implementation_rows(connection, &ids).await?;
-    Ok(WorkSnapshot {
-        rows: page,
-        dependencies,
-        implementations,
-        total,
-        limit: limit as i64,
-        offset: offset as i64,
-    })
-}
-
-async fn work_task_rows(
-    connection: &mut SqliteConnection,
-    filter: &WorkFilter,
-) -> Result<Vec<WorkTaskRow>, RepositoryError> {
-    let mut builder = QueryBuilder::new(
-        "WITH RECURSIVE goal_of(task_id, goal_id) AS ( \
-           SELECT g.id, g.id FROM node g \
-             JOIN node_kind k ON k.id = g.kind_id AND k.name = 'goal' \
-           UNION \
-           SELECT e.source, go.goal_id FROM goal_of go \
-             JOIN edge e ON e.destination = go.task_id \
-             WHERE e.edge_type_id = (SELECT id FROM edge_type WHERE name = 'part_of') \
-         ), tasks AS ( \
-           SELECT n.id, n.name, n.updated_at, \
-             EXISTS(SELECT 1 FROM edge i WHERE i.destination = n.id \
-               AND i.edge_type_id = (SELECT id FROM edge_type WHERE name = 'implements')) AS done \
-           FROM node n JOIN node_kind k ON k.id = n.kind_id AND k.name = 'task' \
-         ), nearest_goal AS ( \
-           SELECT task_id, MIN(goal_id) AS goal_id FROM goal_of GROUP BY task_id \
-         ) \
-         SELECT t.id, t.name, t.updated_at, t.done, \
-           (t.done = 0 AND EXISTS(SELECT 1 FROM edge d WHERE d.source = t.id \
-             AND d.edge_type_id = (SELECT id FROM edge_type WHERE name = 'depends_on') \
-             AND NOT EXISTS(SELECT 1 FROM edge i2 WHERE i2.destination = d.destination \
-               AND i2.edge_type_id = (SELECT id FROM edge_type WHERE name = 'implements')))) AS blocked, \
-           g.id AS goal_id, g.name AS goal_name \
-         FROM tasks t \
-         LEFT JOIN nearest_goal ng ON ng.task_id = t.id \
-         LEFT JOIN node g ON g.id = ng.goal_id \
-         WHERE 1 = 1",
-    );
-    if let Some(goal) = filter.goal {
-        builder.push(
-            " AND EXISTS (SELECT 1 FROM goal_of go WHERE go.task_id = t.id AND go.goal_id = ",
-        );
-        builder.push_bind(goal);
-        builder.push(")");
-    }
-    if let Some(repo) = filter.repo {
-        builder.push(
-            " AND EXISTS (SELECT 1 FROM goal_of go JOIN edge b ON b.source = go.goal_id \
-               AND b.edge_type_id = (SELECT id FROM edge_type WHERE name = 'belongs_to') \
-               WHERE go.task_id = t.id AND b.destination = ",
-        );
-        builder.push_bind(repo);
-        builder.push(")");
-    }
-    builder.push(" ORDER BY t.id");
-    let rows = builder
-        .build_query_as::<WorkTaskRow>()
-        .fetch_all(&mut *connection)
-        .await?;
-    Ok(rows)
-}
-
-async fn work_dependency_rows(
-    connection: &mut SqliteConnection,
-    task_ids: &[i64],
-) -> Result<Vec<WorkDependencyRow>, RepositoryError> {
-    if task_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut builder = QueryBuilder::new(
-        "SELECT d.source AS task_id, d.destination AS dependency_id, \
-           n.name AS dependency_name, \
-           EXISTS(SELECT 1 FROM edge i WHERE i.destination = d.destination \
-             AND i.edge_type_id = (SELECT id FROM edge_type WHERE name = 'implements')) AS done \
-         FROM edge d JOIN node n ON n.id = d.destination \
-         WHERE d.edge_type_id = (SELECT id FROM edge_type WHERE name = 'depends_on') \
-           AND d.source IN (",
-    );
-    let mut separated = builder.separated(", ");
-    for id in task_ids {
-        separated.push_bind(*id);
-    }
-    builder.push(") ORDER BY d.source, d.destination");
-    let rows = builder
-        .build_query_as::<WorkDependencyRow>()
-        .fetch_all(&mut *connection)
-        .await?;
-    Ok(rows)
-}
-
-async fn work_implementation_rows(
-    connection: &mut SqliteConnection,
-    task_ids: &[i64],
-) -> Result<Vec<WorkImplementationRow>, RepositoryError> {
-    if task_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut builder = QueryBuilder::new(
-        "SELECT i.destination AS task_id, c.id AS change_id, c.name AS change_name \
-         FROM edge i JOIN node c ON c.id = i.source \
-         WHERE i.edge_type_id = (SELECT id FROM edge_type WHERE name = 'implements') \
-           AND i.destination IN (",
-    );
-    let mut separated = builder.separated(", ");
-    for id in task_ids {
-        separated.push_bind(*id);
-    }
-    builder.push(") ORDER BY i.destination, c.id");
-    let rows = builder
-        .build_query_as::<WorkImplementationRow>()
-        .fetch_all(&mut *connection)
-        .await?;
-    Ok(rows)
-}
-
 fn push_edge_conditions(builder: &mut QueryBuilder<Sqlite>, filter: &EdgeFilter) {
     if let Some(edge_type) = &filter.edge_type {
         builder.push(" AND e.edge_type_id = (SELECT id FROM edge_type WHERE name = ");
@@ -3020,28 +2659,77 @@ fn push_query_edge_condition(
     condition: &EdgeCondition,
     negate: bool,
 ) {
+    push_edge_condition(builder, condition, negate, 0, "n.id");
+}
+
+fn push_edge_condition(
+    builder: &mut QueryBuilder<Sqlite>,
+    condition: &EdgeCondition,
+    negate: bool,
+    depth: usize,
+    node: &str,
+) {
+    let edge = format!("e{depth}");
+    let ty = format!("t{depth}");
     builder.push(if negate {
-        " AND NOT EXISTS ("
+        " AND NOT EXISTS (SELECT 1 FROM edge "
     } else {
-        " AND EXISTS ("
+        " AND EXISTS (SELECT 1 FROM edge "
     });
-    builder.push(
-        "SELECT 1 FROM edge qe JOIN edge_type qt ON qt.id = qe.edge_type_id WHERE qt.name = ",
-    );
-    builder.push_bind(condition.edge_type.clone());
-    builder.push(" AND (");
-    match condition.direction {
-        QueryDirection::Outgoing => {
-            builder.push("qe.source = n.id");
+    builder.push(&edge);
+    builder.push(" JOIN edge_type ");
+    builder.push(&ty);
+    builder.push(" ON ");
+    builder.push(&ty);
+    builder.push(".id = ");
+    builder.push(&edge);
+    builder.push(".edge_type_id WHERE ");
+    match &condition.edge_type {
+        Some(name) => {
+            builder.push(&ty);
+            builder.push(".name = ");
+            builder.push_bind(name.clone());
         }
-        QueryDirection::Incoming => {
-            builder.push("qe.destination = n.id");
-        }
-        QueryDirection::Both => {
-            builder.push("qe.source = n.id OR qe.destination = n.id");
+        None => {
+            builder.push(&ty);
+            builder.push(".resolves = 1");
         }
     }
-    builder.push("))");
+    builder.push(" AND ");
+    match condition.direction {
+        QueryDirection::Outgoing => {
+            builder.push(&edge);
+            builder.push(".source = ");
+            builder.push(node);
+        }
+        QueryDirection::Incoming => {
+            builder.push(&edge);
+            builder.push(".destination = ");
+            builder.push(node);
+        }
+        QueryDirection::Both => {
+            builder.push("(");
+            builder.push(&edge);
+            builder.push(".source = ");
+            builder.push(node);
+            builder.push(" OR ");
+            builder.push(&edge);
+            builder.push(".destination = ");
+            builder.push(node);
+            builder.push(")");
+        }
+    }
+    if let Some(nested) = &condition.and {
+        let far = match condition.direction {
+            QueryDirection::Outgoing => format!("{edge}.destination"),
+            QueryDirection::Incoming => format!("{edge}.source"),
+            QueryDirection::Both => format!(
+                "(CASE WHEN {edge}.source = {node} THEN {edge}.destination ELSE {edge}.source END)"
+            ),
+        };
+        push_edge_condition(builder, nested, nested.negate, depth + 1, &far);
+    }
+    builder.push(")");
 }
 
 fn push_node_query_order(builder: &mut QueryBuilder<Sqlite>, order: &[crate::model::QueryOrder]) {
@@ -3259,11 +2947,14 @@ async fn query_nodes_items(
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     let tags = node_tag_map(connection, &ids).await?;
     let properties = node_property_map(connection, &ids).await?;
+    let (expanded, dropped) = expanded_edges_in(connection, &ids, &query.expand).await?;
     Ok((
         NodeQuerySnapshot {
             rows,
             tags,
             properties,
+            expanded,
+            dropped,
         },
         total,
     ))
@@ -3377,6 +3068,198 @@ fn tags_equal(current: &[String], proposed: &[String]) -> bool {
     current == proposed
 }
 
+async fn expanded_edges_in(
+    connection: &mut SqliteConnection,
+    ids: &[i64],
+    groups: &[ExpandEdge],
+) -> Result<(Vec<ExpandedEdge>, HashMap<i64, usize>), RepositoryError> {
+    if ids.is_empty() || groups.is_empty() {
+        return Ok((Vec::new(), HashMap::new()));
+    }
+    let mut kept: Vec<ExpandedEdge> = Vec::new();
+    let mut per_row: HashMap<i64, usize> = HashMap::new();
+    let mut dropped: HashMap<i64, usize> = HashMap::new();
+    for group in groups {
+        let unwanted = match group.direction {
+            QueryDirection::Outgoing => Some(false),
+            QueryDirection::Incoming => Some(true),
+            QueryDirection::Both => None,
+        };
+        for outgoing in [true, false] {
+            if unwanted == Some(outgoing) {
+                continue;
+            }
+            let direction = if outgoing {
+                RelationDirection::Outgoing
+            } else {
+                RelationDirection::Ingoing
+            };
+            for row in expanded_edge_rows(connection, ids, group, outgoing, direction).await? {
+                let seen = per_row.entry(row.node_id).or_insert(0);
+                if *seen < MAX_EXPANDED_EDGES_PER_ROW {
+                    *seen += 1;
+                    kept.push(row);
+                } else {
+                    *dropped.entry(row.node_id).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    kept.sort_by(|left, right| {
+        left.node_id
+            .cmp(&right.node_id)
+            .then(left.edge_type.cmp(&right.edge_type))
+            .then(left.other_id.cmp(&right.other_id))
+    });
+    if kept.len() > MAX_EXPANDED_EDGES_PER_PAGE {
+        for row in kept.split_off(MAX_EXPANDED_EDGES_PER_PAGE) {
+            *dropped.entry(row.node_id).or_insert(0) += 1;
+        }
+    }
+    Ok((kept, dropped))
+}
+
+async fn expanded_edge_rows(
+    connection: &mut SqliteConnection,
+    ids: &[i64],
+    group: &ExpandEdge,
+    outgoing: bool,
+    direction: RelationDirection,
+) -> Result<Vec<ExpandedEdge>, RepositoryError> {
+    let (page_side, other_side) = if outgoing {
+        ("e.source", "e.destination")
+    } else {
+        ("e.destination", "e.source")
+    };
+    let mut builder = QueryBuilder::new(format!(
+        "SELECT {page_side} AS node_id, t.name AS edge_type, e.properties AS edge_properties, \
+         n.id AS other_id, k.name AS other_kind, n.name AS other_name \
+         FROM edge e JOIN edge_type t ON t.id = e.edge_type_id \
+         JOIN node n ON n.id = {other_side} JOIN node_kind k ON k.id = n.kind_id \
+         WHERE "
+    ));
+    match &group.edge_type {
+        Some(name) => {
+            builder.push("t.name = ");
+            builder.push_bind(name.clone());
+        }
+        None => {
+            builder.push("t.resolves = 1");
+        }
+    }
+    builder.push(format!(" AND {page_side} IN ("));
+    let mut separated = builder.separated(", ");
+    for id in ids {
+        separated.push_bind(*id);
+    }
+    builder.push(") ORDER BY node_id, n.id");
+    let rows = builder
+        .build_query_as::<ExpandedEdgeRow>()
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ExpandedEdge {
+            node_id: row.node_id,
+            direction,
+            edge_type: row.edge_type,
+            edge_properties: serde_json::from_str(&row.edge_properties)
+                .unwrap_or_else(|_| serde_json::json!({})),
+            other_id: row.other_id,
+            other_kind: row.other_kind,
+            other_name: row.other_name,
+        })
+        .collect())
+}
+
+async fn replace_edge_set_items(
+    connection: &mut SqliteConnection,
+    node_id: i64,
+    edge_type_id: i64,
+    outgoing: bool,
+    neighbors: &[i64],
+) -> Result<EdgeSetReport, RepositoryError> {
+    let mut current: Vec<i64> = if outgoing {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT destination FROM edge WHERE source = ? AND edge_type_id = ? ORDER BY destination",
+        )
+        .bind(node_id)
+        .bind(edge_type_id)
+        .fetch_all(&mut *connection)
+        .await?
+    } else {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT source FROM edge WHERE destination = ? AND edge_type_id = ? ORDER BY source",
+        )
+        .bind(node_id)
+        .bind(edge_type_id)
+        .fetch_all(&mut *connection)
+        .await?
+    };
+    let wanted: HashSet<i64> = neighbors.iter().copied().collect();
+    let existing: HashSet<i64> = current.iter().copied().collect();
+    let removed: Vec<i64> = current
+        .drain(..)
+        .filter(|id| !wanted.contains(id))
+        .collect();
+    let added: Vec<i64> = neighbors
+        .iter()
+        .copied()
+        .filter(|id| !existing.contains(id))
+        .collect();
+    let mut kept: Vec<i64> = neighbors
+        .iter()
+        .copied()
+        .filter(|id| existing.contains(id))
+        .collect();
+    kept.sort_unstable();
+
+    for destination in &removed {
+        if outgoing {
+            sqlx::query(
+                "DELETE FROM edge WHERE source = ? AND destination = ? AND edge_type_id = ?",
+            )
+            .bind(node_id)
+            .bind(destination)
+            .bind(edge_type_id)
+            .execute(&mut *connection)
+            .await?;
+        } else {
+            sqlx::query(
+                "DELETE FROM edge WHERE source = ? AND destination = ? AND edge_type_id = ?",
+            )
+            .bind(destination)
+            .bind(node_id)
+            .bind(edge_type_id)
+            .execute(&mut *connection)
+            .await?;
+        }
+    }
+    for neighbor in &added {
+        let (source, destination) = if outgoing {
+            (node_id, *neighbor)
+        } else {
+            (*neighbor, node_id)
+        };
+        sqlx::query(
+            "INSERT INTO edge (source, destination, edge_type_id, properties) VALUES (?, ?, ?, '{}')",
+        )
+        .bind(source)
+        .bind(destination)
+        .bind(edge_type_id)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(EdgeSetReport {
+        added,
+        removed,
+        kept,
+    })
+}
+
+pub(crate) const MAX_EXPANDED_EDGES_PER_ROW: usize = 50;
+pub(crate) const MAX_EXPANDED_EDGES_PER_PAGE: usize = 1000;
+
 fn push_reach_cte(builder: &mut QueryBuilder<Sqlite>, reach: &ReachFilter) {
     builder.push(
         "WITH RECURSIVE reach(id) AS ( \
@@ -3393,12 +3276,27 @@ fn push_reach_cte(builder: &mut QueryBuilder<Sqlite>, reach: &ReachFilter) {
     builder.push_bind(reach.via.clone());
     builder.push(" IS NULL OR e.edge_type_id = (SELECT id FROM edge_type WHERE name = ");
     builder.push_bind(reach.via.clone());
-    builder.push(
-        ")) UNION SELECT e.source FROM edge e JOIN reach r ON e.destination = r.id \
-         WHERE e.edge_type_id = (SELECT id FROM edge_type WHERE name = ",
-    );
-    builder.push_bind(reach.descend.clone());
-    builder.push(")) ");
+    builder.push(")) UNION SELECT ");
+    builder.push_bind(reach.within);
+    if let Some(descend) = &reach.descend {
+        if reach.direction != QueryDirection::Outgoing {
+            builder.push(
+                " UNION SELECT e.source FROM edge e JOIN reach r ON e.destination = r.id \
+                 WHERE e.edge_type_id = (SELECT id FROM edge_type WHERE name = ",
+            );
+            builder.push_bind(descend.clone());
+            builder.push(")");
+        }
+        if reach.direction != QueryDirection::Incoming {
+            builder.push(
+                " UNION SELECT e.destination FROM edge e JOIN reach r ON e.source = r.id \
+                 WHERE e.edge_type_id = (SELECT id FROM edge_type WHERE name = ",
+            );
+            builder.push_bind(descend.clone());
+            builder.push(")");
+        }
+    }
+    builder.push(") ");
 }
 
 fn push_node_conditions(

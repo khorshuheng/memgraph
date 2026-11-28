@@ -83,8 +83,6 @@ pub struct GraphHealthResponse {
     pub edge_types: Vec<EdgeTypeUsageResponse>,
     pub isolated_node_count: i64,
     pub isolated_nodes: Vec<IsolatedNodeResponse>,
-    pub unanchored_work_count: i64,
-    pub unanchored_work: Vec<IsolatedNodeResponse>,
 }
 
 impl From<GraphHealthModel> for GraphHealthResponse {
@@ -98,8 +96,6 @@ impl From<GraphHealthModel> for GraphHealthResponse {
             edge_types: health.edge_types.into_iter().map(Into::into).collect(),
             isolated_node_count: health.isolated_count,
             isolated_nodes: health.isolated.into_iter().map(Into::into).collect(),
-            unanchored_work_count: health.unanchored_count,
-            unanchored_work: health.unanchored.into_iter().map(Into::into).collect(),
         }
     }
 }

@@ -7,24 +7,22 @@ use axum::{
 use crate::{
     dto::{
         graph::{
-            ApplyPackParameters, CreateChangeParameters, CreateEdgeParameters,
-            CreateEdgeTypeParameters, CreateNodeKindParameters, CreateNodeParameters,
-            CreatePlanParameters, CreateTaskParameters, DeleteEdgeParameters, EdgeListParameters,
-            EdgeListResponse, EdgeTypeResponse, FillNames, GoalTreeResponse, GraphExportResponse,
-            ImportParameters, ImportReportResponse, ListNodesParameters, ListNodesResponse,
-            NeighborParameters, NeighborResponse, NodeKindResponse, NodeResponse,
-            PackReportResponse, PageParameters, PlanResponse, PlanTaskResponse, QueryParameters,
-            QueryResponse, ReplaceTagsParameters, SearchHitResponse, SearchParameters,
+            ApplyPackParameters, CreateEdgeParameters, CreateEdgeTypeParameters,
+            CreateNodeKindParameters, CreateNodeParameters, DeleteEdgeParameters,
+            EdgeListParameters, EdgeListResponse, EdgeSetResponse, EdgeTypeResponse, FillNames,
+            GraphExportResponse, ImportParameters, ImportReportResponse, ListNodesParameters,
+            ListNodesResponse, NeighborParameters, NeighborResponse, NodeKindResponse,
+            NodeResponse, PackReportResponse, QueryParameters, QueryResponse,
+            ReplaceEdgeSetParameters, ReplaceTagsParameters, SearchHitResponse, SearchParameters,
             SearchResponse, TagUsageResponse, UpdateEdgeParameters, UpdateNodeParameters,
-            UpdateTaskParameters, VocabularyResponse, WorkListResponse, WorkParameters,
-            WorkTaskResponse,
+            VocabularyResponse,
         },
         health::GraphHealthResponse,
         wrapper::{ApiError, ApiList, ApiSuccess},
     },
     model::{
-        ChangeDraft, Edge, EdgeFilter, EdgeType, ImportDraft, Node, NodeFilter, NodeKind,
-        NodePatch, PackDraft, PlanDraft, QueryRequest, TaskDraft, TaskPatch, WorkFilter,
+        Edge, EdgeFilter, EdgeType, ImportDraft, Node, NodeFilter, NodeKind, NodePatch, PackDraft,
+        QueryRequest,
     },
     state::AppState,
 };
@@ -41,15 +39,6 @@ const NODE_PROJECTION_FIELDS: [&str; 11] = [
     "version",
     "created_at",
     "updated_at",
-];
-const WORK_PROJECTION_FIELDS: [&str; 7] = [
-    "id",
-    "name",
-    "status",
-    "updated_at",
-    "goal",
-    "depends_on",
-    "implemented_by",
 ];
 
 fn parse_fields(raw: Option<&str>) -> Result<Vec<String>, ApiError> {
@@ -103,15 +92,6 @@ fn project_node(node: NodeResponse, fields: &[String]) -> Result<serde_json::Val
         serde_json::to_value(node).unwrap_or(serde_json::Value::Null),
         fields,
         &NODE_PROJECTION_FIELDS,
-        "fields",
-    )
-}
-
-fn project_work(task: WorkTaskResponse, fields: &[String]) -> Result<serde_json::Value, ApiError> {
-    project_value(
-        serde_json::to_value(task).unwrap_or(serde_json::Value::Null),
-        fields,
-        &WORK_PROJECTION_FIELDS,
         "fields",
     )
 }
@@ -325,107 +305,6 @@ pub async fn create_node(
 #[utoipa::path(
     tag = "Graph",
     post,
-    path = "/tasks",
-    request_body = CreateTaskParameters,
-    responses((status = 201, description = "Task created", body = ApiSuccess<NodeResponse>))
-)]
-pub async fn create_task(
-    State(state): State<AppState>,
-    Json(params): Json<CreateTaskParameters>,
-) -> Result<ApiSuccess<NodeResponse>, ApiError> {
-    let draft: TaskDraft = params.into();
-    let created = state.graph_service.create_task(&draft).await?;
-    let tags = state.graph_service.node_tags(created.id).await?;
-    let properties = state.graph_service.node_properties(created.id).await?;
-    let mut data = NodeResponse::with_tags_and_properties(created, tags, properties);
-    fill_names(&state, &mut data).await?;
-    Ok(ApiSuccess {
-        status: StatusCode::CREATED,
-        data,
-    })
-}
-
-#[utoipa::path(
-    tag = "Graph",
-    post,
-    path = "/changes",
-    request_body = CreateChangeParameters,
-    responses(
-        (status = 201, description = "Change recorded", body = ApiSuccess<NodeResponse>),
-        (status = 404, description = "A referenced task was not found"),
-        (status = 409, description = "A change with this commit already exists"),
-        (status = 422, description = "A referenced file is unknown, a node has the wrong kind, or properties violate the change kind")
-    )
-)]
-pub async fn create_change(
-    State(state): State<AppState>,
-    Json(params): Json<CreateChangeParameters>,
-) -> Result<ApiSuccess<NodeResponse>, ApiError> {
-    let draft: ChangeDraft = params.into();
-    let created = state.graph_service.create_change(&draft).await?;
-    let tags = state.graph_service.node_tags(created.id).await?;
-    let properties = state.graph_service.node_properties(created.id).await?;
-    let mut data = NodeResponse::with_tags_and_properties(created, tags, properties);
-    fill_names(&state, &mut data).await?;
-    Ok(ApiSuccess {
-        status: StatusCode::CREATED,
-        data,
-    })
-}
-
-#[utoipa::path(
-    tag = "Graph",
-    post,
-    path = "/plans",
-    request_body = CreatePlanParameters,
-    responses((status = 201, description = "Plan created", body = ApiSuccess<PlanResponse>))
-)]
-pub async fn create_plan(
-    State(state): State<AppState>,
-    Json(params): Json<CreatePlanParameters>,
-) -> Result<ApiSuccess<PlanResponse>, ApiError> {
-    let draft: PlanDraft = params.into();
-    let plan = state.graph_service.create_plan(&draft).await?;
-    let ids: Vec<i64> = plan
-        .goal
-        .iter()
-        .map(|goal| goal.id)
-        .chain(plan.tasks.iter().map(|task| task.node.id))
-        .collect();
-    let mut tags = state.graph_service.node_tags_for_ids(&ids).await?;
-    let mut properties = state.graph_service.node_properties_for_ids(&ids).await?;
-    let goal = plan.goal.map(|goal| {
-        let tags = tags.remove(&goal.id).unwrap_or_default();
-        let properties = properties
-            .remove(&goal.id)
-            .unwrap_or_else(|| serde_json::json!({}));
-        NodeResponse::with_tags_and_properties(goal, tags, properties)
-    });
-    let tasks = plan
-        .tasks
-        .into_iter()
-        .map(|task| {
-            let tags = tags.remove(&task.node.id).unwrap_or_default();
-            let properties = properties
-                .remove(&task.node.id)
-                .unwrap_or_else(|| serde_json::json!({}));
-            PlanTaskResponse {
-                key: task.key,
-                node: NodeResponse::with_tags_and_properties(task.node, tags, properties),
-            }
-        })
-        .collect();
-    let mut data = PlanResponse { goal, tasks };
-    fill_names(&state, &mut data).await?;
-    Ok(ApiSuccess {
-        status: StatusCode::CREATED,
-        data,
-    })
-}
-
-#[utoipa::path(
-    tag = "Graph",
-    post,
     path = "/graph/import",
     request_body = ImportParameters,
     responses((status = 200, description = "Batch import applied", body = ApiSuccess<ImportReportResponse>))
@@ -543,41 +422,6 @@ pub async fn list_nodes(
             limit: page.limit,
             offset: page.offset,
         },
-    })
-}
-
-#[utoipa::path(
-    tag = "Graph",
-    patch,
-    path = "/tasks/{task_id}",
-    request_body = UpdateTaskParameters,
-    params(("task_id" = i64, Path, description = "Task id")),
-    responses((status = 200, description = "Task updated", body = ApiSuccess<NodeResponse>))
-)]
-pub async fn update_task(
-    State(state): State<AppState>,
-    Path(task_id): Path<i64>,
-    headers: HeaderMap,
-    Json(params): Json<UpdateTaskParameters>,
-) -> Result<ApiSuccess<NodeResponse>, ApiError> {
-    let patch: TaskPatch = params.into();
-    let expected = parse_if_match(&headers)?;
-    let updated = match expected {
-        Some(version) => {
-            state
-                .graph_service
-                .update_task_checked(task_id, &patch, version)
-                .await?
-        }
-        None => state.graph_service.update_task(task_id, &patch).await?,
-    };
-    let tags = state.graph_service.node_tags(updated.id).await?;
-    let properties = state.graph_service.node_properties(updated.id).await?;
-    let mut data = NodeResponse::with_tags_and_properties(updated, tags, properties);
-    fill_names(&state, &mut data).await?;
-    Ok(ApiSuccess {
-        status: StatusCode::OK,
-        data,
     })
 }
 
@@ -722,124 +566,32 @@ pub async fn list_tags(
 
 #[utoipa::path(
     tag = "Graph",
-    get,
-    path = "/work/pending",
-    params(WorkParameters),
+    put,
+    path = "/nodes/{node_id}/edges/{edge_type}",
+    request_body = ReplaceEdgeSetParameters,
+    params(
+        ("node_id" = i64, Path, description = "Node id"),
+        ("edge_type" = String, Path, description = "Edge type name")
+    ),
     responses(
-        (status = 200, description = "Unfinished tasks with their dependency state", body = ApiSuccess<WorkListResponse>),
-        (status = 404, description = "Goal or repo filter not found"),
-        (status = 422, description = "Filter node has the wrong kind")
+        (status = 200, description = "Edge set replaced", body = ApiSuccess<EdgeSetResponse>),
+        (status = 404, description = "Node not found"),
+        (status = 422, description = "Unknown edge type or neighbour, or the set violates an edge-type contract")
     )
 )]
-pub async fn work_pending(
+pub async fn replace_edges(
     State(state): State<AppState>,
-    Query(params): Query<WorkParameters>,
-) -> Result<ApiSuccess<WorkListResponse>, ApiError> {
-    let fields = parse_fields(params.fields.as_deref())?;
-    let limit = params.limit;
-    let offset = params.offset;
-    let filter: WorkFilter = params.into();
-    let page = state
+    Path((node_id, edge_type)): Path<(i64, String)>,
+    Json(params): Json<ReplaceEdgeSetParameters>,
+) -> Result<ApiSuccess<EdgeSetResponse>, ApiError> {
+    let direction = params.direction.into();
+    let report = state
         .graph_service
-        .work_report(&filter, false, limit, offset)
+        .replace_edge_set(node_id, &edge_type, direction, &params.neighbors)
         .await?;
-    let items = page
-        .items
-        .into_iter()
-        .map(WorkTaskResponse::from)
-        .map(|task| project_work(task, &fields))
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(ApiSuccess {
         status: StatusCode::OK,
-        data: WorkListResponse {
-            items,
-            total: page.total,
-            limit: page.limit,
-            offset: page.offset,
-        },
-    })
-}
-
-#[utoipa::path(
-    tag = "Graph",
-    get,
-    path = "/work/next",
-    params(WorkParameters),
-    responses(
-        (status = 200, description = "Unfinished tasks whose dependencies are all done", body = ApiSuccess<WorkListResponse>),
-        (status = 404, description = "Goal or repo filter not found"),
-        (status = 422, description = "Filter node has the wrong kind")
-    )
-)]
-pub async fn work_next(
-    State(state): State<AppState>,
-    Query(params): Query<WorkParameters>,
-) -> Result<ApiSuccess<WorkListResponse>, ApiError> {
-    let fields = parse_fields(params.fields.as_deref())?;
-    let limit = params.limit;
-    let offset = params.offset;
-    let filter: WorkFilter = params.into();
-    let page = state
-        .graph_service
-        .work_report(&filter, true, limit, offset)
-        .await?;
-    let items = page
-        .items
-        .into_iter()
-        .map(WorkTaskResponse::from)
-        .map(|task| project_work(task, &fields))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ApiSuccess {
-        status: StatusCode::OK,
-        data: WorkListResponse {
-            items,
-            total: page.total,
-            limit: page.limit,
-            offset: page.offset,
-        },
-    })
-}
-
-#[utoipa::path(
-    tag = "Graph",
-    get,
-    path = "/goals/{goal_id}/tree",
-    params(PageParameters, ("goal_id" = i64, Path, description = "Goal id")),
-    responses(
-        (status = 200, description = "Goal with its task tree and status", body = ApiSuccess<GoalTreeResponse>),
-        (status = 404, description = "Goal not found"),
-        (status = 422, description = "Node is not a goal")
-    )
-)]
-pub async fn goal_tree(
-    State(state): State<AppState>,
-    Path(goal_id): Path<i64>,
-    Query(params): Query<PageParameters>,
-) -> Result<ApiSuccess<GoalTreeResponse>, ApiError> {
-    let fields = parse_fields(params.fields.as_deref())?;
-    let (goal, page) = state
-        .graph_service
-        .goal_tree(goal_id, params.limit, params.offset)
-        .await?;
-    let tags = state.graph_service.node_tags(goal.id).await?;
-    let properties = state.graph_service.node_properties(goal.id).await?;
-    let tasks = page
-        .items
-        .into_iter()
-        .map(WorkTaskResponse::from)
-        .map(|task| project_work(task, &fields))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut data = GoalTreeResponse {
-        goal: NodeResponse::with_tags_and_properties(goal, tags, properties),
-        tasks,
-        total: page.total,
-        limit: page.limit,
-        offset: page.offset,
-    };
-    fill_names(&state, &mut data).await?;
-    Ok(ApiSuccess {
-        status: StatusCode::OK,
-        data,
+        data: report.into(),
     })
 }
 
@@ -1130,9 +882,8 @@ mod tests {
     use super::*;
     use crate::config::{AppConfig, DatabaseConfig, PagingConfig, ServerConfig};
     use crate::dto::graph::{
-        CreatePlanGoalParameters, CreatePlanTaskParameters, ImportConflictParameters,
-        ImportNodeParameters, NeighborDirection, NodeSelectorParameters, PackEdgeTypeParameters,
-        PackNodeKindParameters, PackPropertyParameters, PlanAnchorParameters,
+        ImportConflictParameters, ImportNodeParameters, NeighborDirection, NodeSelectorParameters,
+        PackEdgeTypeParameters, PackNodeKindParameters, PackPropertyParameters,
     };
     use crate::model::{PackNodeKind, PackProperty};
 
@@ -1192,64 +943,6 @@ mod tests {
         .data
     }
 
-    async fn seed_anchored_goal(state: &AppState) -> i64 {
-        let repo_kind = seed_kind(state, "repo").await;
-        seed_kind(state, "goal").await;
-        seed_kind(state, "task").await;
-        seed_kind(state, "file").await;
-        seed_kind(state, "change").await;
-        for (name, source, destination) in [
-            ("belongs_to", "goal", "repo"),
-            ("part_of", "task", "task,goal"),
-            ("depends_on", "task", "task"),
-            ("affects", "task", "file"),
-            ("implements", "change", "task"),
-            ("modifies", "change", "file"),
-        ] {
-            state
-                .graph_service
-                .create_edge_type(&EdgeType {
-                    id: 0,
-                    name: name.to_string(),
-                    description: String::new(),
-                    resolves: false,
-                    single_outgoing: false,
-                    acyclic: false,
-                    source_kinds: Some(source.to_string()),
-                    destination_kinds: Some(destination.to_string()),
-                    updated_at: String::new(),
-                })
-                .await
-                .expect("edge type");
-        }
-        let repo = new_node(state, repo_kind, "acme/widget", "", "", &[]).await;
-        create_plan(
-            State(state.clone()),
-            Json(CreatePlanParameters {
-                goal: Some(CreatePlanGoalParameters {
-                    id: None,
-                    name: "ship".to_string(),
-                    description: String::new(),
-                    content: String::new(),
-                    properties: None,
-                    tags: None,
-                }),
-                goal_id: None,
-                anchor: Some(PlanAnchorParameters {
-                    node_id: repo.id,
-                    edge_type: "belongs_to".to_string(),
-                }),
-                tasks: vec![],
-            }),
-        )
-        .await
-        .expect("create anchored goal")
-        .data
-        .goal
-        .expect("goal")
-        .id
-    }
-
     async fn search_handler(
         state: &AppState,
         params: SearchParameters,
@@ -1282,91 +975,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_and_update_task_expose_and_replace_tags() {
-        let state = test_state().await;
-        let goal = seed_anchored_goal(&state).await;
-
-        let created = create_task(
-            State(state.clone()),
-            Json(CreateTaskParameters {
-                id: None,
-                name: "tagged task".to_string(),
-                description: String::new(),
-                content: String::new(),
-                parent: Some(goal),
-                depends_on: vec![],
-                affects: vec![],
-                properties: None,
-                tags: Some(vec!["Repo:X".to_string(), " Phase:Plan ".to_string()]),
-            }),
-        )
-        .await
-        .expect("create task")
-        .data;
-        assert_eq!(created.tags, vec!["phase:plan", "repo:x"]);
-
-        let updated = update_task(
-            State(state.clone()),
-            Path(created.id),
-            HeaderMap::new(),
-            Json(UpdateTaskParameters {
-                name: None,
-                description: Some("changed".to_string()),
-                content: None,
-                properties: None,
-                parent: None,
-                depends_on: None,
-                affects: None,
-                tags: Some(vec!["Other".to_string()]),
-            }),
-        )
-        .await
-        .expect("update task")
-        .data;
-        assert_eq!(updated.tags, vec!["other"]);
-
-        let preserved = update_task(
-            State(state.clone()),
-            Path(created.id),
-            HeaderMap::new(),
-            Json(UpdateTaskParameters {
-                name: None,
-                description: Some("again".to_string()),
-                content: None,
-                properties: None,
-                parent: None,
-                depends_on: None,
-                affects: None,
-                tags: None,
-            }),
-        )
-        .await
-        .expect("update task")
-        .data;
-        assert_eq!(preserved.tags, vec!["other"]);
-
-        let cleared = update_task(
-            State(state.clone()),
-            Path(created.id),
-            HeaderMap::new(),
-            Json(UpdateTaskParameters {
-                name: None,
-                description: None,
-                content: None,
-                properties: None,
-                parent: None,
-                depends_on: None,
-                affects: None,
-                tags: Some(vec![]),
-            }),
-        )
-        .await
-        .expect("clear tags")
-        .data;
-        assert!(cleared.tags.is_empty());
-    }
-
-    #[tokio::test]
     async fn list_nodes_and_tags_directory_expose_tags() {
         let state = test_state().await;
         let kind = seed_kind(&state, "decision").await;
@@ -1376,6 +984,7 @@ mod tests {
         let listed = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -1564,31 +1173,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_task_requires_a_task_node() {
-        let state = test_state().await;
-        let kind = seed_kind(&state, "decision").await;
-        let node = new_node(&state, kind, "a", "first", "", &[]).await;
-        let error = update_task(
-            State(state.clone()),
-            Path(node.id),
-            HeaderMap::new(),
-            Json(UpdateTaskParameters {
-                name: Some("b".to_string()),
-                description: None,
-                content: None,
-                properties: None,
-                parent: None,
-                depends_on: None,
-                affects: None,
-                tags: None,
-            }),
-        )
-        .await
-        .expect_err("non-task rejected");
-        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    #[tokio::test]
     async fn unknown_node_tags_are_not_found() {
         let state = test_state().await;
         let error = get_node_tags(State(state.clone()), Path(999))
@@ -1688,6 +1272,38 @@ mod tests {
         assert!(serde_json::from_str::<UpdateNodeParameters>(r#"{"description":"x"}"#).is_ok());
     }
 
+    #[test]
+    fn query_and_import_reject_unknown_keys() {
+        for body in [
+            r#"{"where":{"kind":"task","scope":"active"}}"#,
+            r#"{"where":{"kind":"task","within_id":1}}"#,
+            r#"{"where":{"kind":"task","not_has_edge":{"edge_type":"implements","side":"in"}}}"#,
+            r#"{"where":{"kind":"task"},"bogus":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<QueryParameters>(body).is_err(),
+                "query body should be rejected: {body}"
+            );
+        }
+        assert!(
+            serde_json::from_str::<QueryParameters>(
+                r#"{"where":{"kind":"task","not_has_edge":{"edge_type":"implements","direction":"in"}}}"#
+            )
+            .is_ok()
+        );
+
+        assert!(
+            serde_json::from_str::<ImportParameters>(r#"{"nodes":[],"bogus":1}"#).is_err(),
+            "import body should be rejected"
+        );
+        assert!(
+            serde_json::from_str::<ImportParameters>(
+                r#"{"on_conflict":"error","nodes":[{"kind":"task","name":"x"}]}"#
+            )
+            .is_ok()
+        );
+    }
+
     #[tokio::test]
     async fn updates_a_node_over_http() {
         let state = test_state().await;
@@ -1779,6 +1395,7 @@ mod tests {
         let listed = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -1855,6 +1472,7 @@ mod tests {
         let listed = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -1895,6 +1513,7 @@ mod tests {
         let error = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -2126,80 +1745,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_responses_include_task_and_goal_properties() {
-        let state = test_state().await;
-        let repo_kind = seed_kind(&state, "repo").await;
-        seed_kind(&state, "goal").await;
-        seed_kind(&state, "task").await;
-        seed_kind(&state, "file").await;
-        for (name, source, destination) in [
-            ("belongs_to", "goal", "repo"),
-            ("part_of", "task", "task,goal"),
-            ("depends_on", "task", "task"),
-            ("affects", "task", "file"),
-        ] {
-            state
-                .graph_service
-                .create_edge_type(&EdgeType {
-                    id: 0,
-                    name: name.to_string(),
-                    description: String::new(),
-                    resolves: false,
-                    single_outgoing: false,
-                    acyclic: false,
-                    source_kinds: Some(source.to_string()),
-                    destination_kinds: Some(destination.to_string()),
-                    updated_at: String::new(),
-                })
-                .await
-                .expect("edge type");
-        }
-        let repo = new_node(&state, repo_kind, "acme/widget", "", "", &[]).await;
-
-        let plan = create_plan(
-            State(state.clone()),
-            Json(CreatePlanParameters {
-                goal: Some(CreatePlanGoalParameters {
-                    id: None,
-                    name: "ship".to_string(),
-                    description: String::new(),
-                    content: String::new(),
-                    properties: Some(serde_json::json!({"owner": "goal"})),
-                    tags: Some(vec!["Goal:Ship".to_string()]),
-                }),
-                goal_id: None,
-                anchor: Some(PlanAnchorParameters {
-                    node_id: repo.id,
-                    edge_type: "belongs_to".to_string(),
-                }),
-                tasks: vec![CreatePlanTaskParameters {
-                    id: None,
-                    key: "t".to_string(),
-                    name: "task".to_string(),
-                    description: String::new(),
-                    content: String::new(),
-                    parent: None,
-                    depends_on: vec![],
-                    affects: vec![],
-                    properties: Some(serde_json::json!({"owner": "task"})),
-                    tags: Some(vec!["Phase:Build".to_string()]),
-                }],
-            }),
-        )
-        .await
-        .expect("create plan")
-        .data;
-        let goal = plan.goal.expect("goal");
-        assert_eq!(goal.properties, serde_json::json!({"owner": "goal"}));
-        assert_eq!(goal.tags, vec!["goal:ship"]);
-        assert_eq!(
-            plan.tasks[0].node.properties,
-            serde_json::json!({"owner": "task"})
-        );
-        assert_eq!(plan.tasks[0].node.tags, vec!["phase:build"]);
-    }
-
-    #[tokio::test]
     async fn node_kind_responses_include_unique_name() {
         let state = test_state().await;
         state
@@ -2257,6 +1802,7 @@ mod tests {
         let error = list_nodes(
             State(state),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -2290,6 +1836,7 @@ mod tests {
         let page = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -2317,6 +1864,7 @@ mod tests {
         let clamped = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -2343,309 +1891,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn work_views_and_goal_tree_expose_task_status() {
-        let state = test_state().await;
-        let goal = seed_anchored_goal(&state).await;
-        let task = create_task(
-            State(state.clone()),
-            Json(CreateTaskParameters {
-                id: None,
-                name: "handler task".to_string(),
-                description: String::new(),
-                content: String::new(),
-                parent: Some(goal),
-                depends_on: vec![],
-                affects: vec![],
-                properties: None,
-                tags: Some(vec!["api".to_string()]),
-            }),
-        )
-        .await
-        .expect("create task")
-        .data;
-
-        let pending = work_pending(
-            State(state.clone()),
-            Query(WorkParameters {
-                goal: Some(goal),
-                repo: None,
-                fields: None,
-                limit: None,
-                offset: None,
-            }),
-        )
-        .await
-        .expect("pending");
-        assert_eq!(pending.data.items.len(), 1);
-        assert_eq!(pending.data.total, 1);
-        assert_eq!(pending.data.items[0]["id"], task.id);
-        assert_eq!(pending.data.items[0]["status"], "pending");
-        assert_eq!(pending.data.items[0]["goal"]["id"], goal);
-
-        let next = work_next(
-            State(state.clone()),
-            Query(WorkParameters {
-                goal: None,
-                repo: None,
-                fields: None,
-                limit: None,
-                offset: None,
-            }),
-        )
-        .await
-        .expect("next");
-        assert_eq!(next.data.items.len(), 1);
-
-        let compact_work = work_pending(
-            State(state.clone()),
-            Query(WorkParameters {
-                goal: Some(goal),
-                repo: None,
-                fields: Some("id,status".to_string()),
-                limit: None,
-                offset: None,
-            }),
-        )
-        .await
-        .expect("compact pending")
-        .data;
-        assert_eq!(
-            compact_work.items[0]
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
-            vec!["id", "status"]
-        );
-
-        let tree = goal_tree(
-            State(state.clone()),
-            Path(goal),
-            Query(PageParameters {
-                fields: Some("id,status".to_string()),
-                limit: None,
-                offset: None,
-            }),
-        )
-        .await
-        .expect("tree")
-        .data;
-        assert_eq!(tree.goal.id, goal);
-        assert_eq!(tree.tasks.len(), 1);
-        assert_eq!(tree.total, 1);
-        assert_eq!(tree.tasks[0]["status"], "pending");
-
-        let error = goal_tree(
-            State(state.clone()),
-            Path(task.id),
-            Query(PageParameters {
-                fields: None,
-                limit: None,
-                offset: None,
-            }),
-        )
-        .await
-        .expect_err("task is not a goal");
-        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
-
-        let error = goal_tree(
-            State(state.clone()),
-            Path(999_999),
-            Query(PageParameters {
-                fields: None,
-                limit: None,
-                offset: None,
-            }),
-        )
-        .await
-        .expect_err("missing goal");
-        assert_eq!(error.status, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn records_a_change_in_one_request() {
-        let state = test_state().await;
-        let goal = seed_anchored_goal(&state).await;
-        let file_kind = state
-            .graph_service
-            .list_node_kinds()
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|kind| kind.name == "file")
-            .expect("file kind")
-            .id;
-        new_node(&state, file_kind, "src/lib.rs", "", "", &[]).await;
-        let _task = create_task(
-            State(state.clone()),
-            Json(CreateTaskParameters {
-                id: None,
-                name: "change task".to_string(),
-                description: String::new(),
-                content: String::new(),
-                parent: Some(goal),
-                depends_on: vec![],
-                affects: vec![],
-                properties: None,
-                tags: None,
-            }),
-        )
-        .await
-        .expect("create task")
-        .data;
-
-        let change = create_change(
-            State(state.clone()),
-            Json(CreateChangeParameters {
-                commit: "feed42".to_string(),
-                title: "handler change".to_string(),
-                summary: "details".to_string(),
-                tasks: vec![NodeSelectorParameters::Named {
-                    kind: "task".to_string(),
-                    name: "change task".to_string(),
-                }],
-                files: vec!["src/lib.rs".to_string()],
-                properties: Some(serde_json::json!({"author": "ada"})),
-                tags: Some(vec!["API".to_string()]),
-            }),
-        )
-        .await
-        .expect("record change")
-        .data;
-        assert_eq!(change.name, "feed42");
-        assert_eq!(change.tags, vec!["api"]);
-        assert_eq!(change.properties, serde_json::json!({"author": "ada"}));
-        let outgoing = state
-            .graph_service
-            .neighbors(change.id, crate::model::NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
-        assert_eq!(outgoing.len(), 2);
-
-        let pending = work_pending(
-            State(state.clone()),
-            Query(WorkParameters {
-                goal: Some(goal),
-                repo: None,
-                fields: None,
-                limit: None,
-                offset: None,
-            }),
-        )
-        .await
-        .expect("pending");
-        assert!(pending.data.items.is_empty());
-    }
-
-    #[tokio::test]
-    async fn task_patch_updates_wiring_and_upsert_keeps_parent() {
-        let state = test_state().await;
-        let goal = seed_anchored_goal(&state).await;
-        let first = create_task(
-            State(state.clone()),
-            Json(CreateTaskParameters {
-                id: None,
-                name: "wiring first".to_string(),
-                description: String::new(),
-                content: String::new(),
-                parent: Some(goal),
-                depends_on: vec![],
-                affects: vec![],
-                properties: None,
-                tags: None,
-            }),
-        )
-        .await
-        .expect("first task")
-        .data;
-        let second = create_task(
-            State(state.clone()),
-            Json(CreateTaskParameters {
-                id: None,
-                name: "wiring second".to_string(),
-                description: String::new(),
-                content: String::new(),
-                parent: Some(goal),
-                depends_on: vec![],
-                affects: vec![],
-                properties: None,
-                tags: None,
-            }),
-        )
-        .await
-        .expect("second task")
-        .data;
-
-        let updated = update_task(
-            State(state.clone()),
-            Path(first.id),
-            HeaderMap::new(),
-            Json(UpdateTaskParameters {
-                name: None,
-                description: None,
-                content: None,
-                properties: None,
-                tags: None,
-                parent: Some(second.id),
-                depends_on: Some(vec![second.id]),
-                affects: Some(vec![]),
-            }),
-        )
-        .await
-        .expect("patch wiring")
-        .data;
-        assert_eq!(updated.version, first.version + 1);
-
-        let parents = state
-            .graph_service
-            .neighbors(
-                first.id,
-                crate::model::NeighborDirection::Outgoing,
-                Some("part_of"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            parents
-                .iter()
-                .map(|neighbor| neighbor.node.id)
-                .collect::<Vec<_>>(),
-            vec![second.id]
-        );
-
-        let upserted = create_task(
-            State(state.clone()),
-            Json(CreateTaskParameters {
-                id: Some(first.id),
-                name: "wiring first".to_string(),
-                description: "changed".to_string(),
-                content: String::new(),
-                parent: None,
-                depends_on: vec![],
-                affects: vec![],
-                properties: None,
-                tags: None,
-            }),
-        )
-        .await
-        .expect("upsert without parent")
-        .data;
-        assert_eq!(upserted.description, "changed");
-        let parents = state
-            .graph_service
-            .neighbors(
-                first.id,
-                crate::model::NeighborDirection::Outgoing,
-                Some("part_of"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(parents.len(), 1);
-        assert_eq!(parents[0].node.id, second.id);
-    }
-
-    #[tokio::test]
     async fn list_nodes_projects_orders_and_filters_since() {
         let state = test_state().await;
         let kind = seed_kind(&state, "person").await;
@@ -2655,6 +1900,7 @@ mod tests {
         let listed = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -2691,6 +1937,7 @@ mod tests {
         let future = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -2716,6 +1963,7 @@ mod tests {
         let bad_field = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -2741,6 +1989,7 @@ mod tests {
         let bad_order = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -2798,6 +2047,7 @@ mod tests {
         let batch = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -2833,6 +2083,7 @@ mod tests {
         let named = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: None,
                 name: None,
                 tags: None,
@@ -2859,6 +2110,7 @@ mod tests {
         let error = list_nodes(
             State(state.clone()),
             Query(ListNodesParameters {
+                direction: None,
                 kind: Some("person".to_string()),
                 name: None,
                 tags: None,

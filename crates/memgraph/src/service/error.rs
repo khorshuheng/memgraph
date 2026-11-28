@@ -31,6 +31,7 @@ impl From<RepositoryError> for ServiceError {
             RepositoryError::Busy(err) => ServiceError::Unavailable(err),
             RepositoryError::LimitExceeded(err) => ServiceError::PayloadTooLarge(err),
             RepositoryError::PreconditionFailed(err) => ServiceError::PreconditionFailed(err),
+            RepositoryError::Conflict(err) => ServiceError::Conflict(err),
             err => ServiceError::InternalError(err.to_string()),
         }
     }

@@ -124,6 +124,12 @@ pub const ENDPOINTS: &[EndpointDoc] = &[
         example: "curl $BASE/api/tags",
     },
     EndpointDoc {
+        method: "PUT",
+        path: "/api/nodes/{node_id}/edges/{edge_type}",
+        description: "Replace every edge of one type on one side of a node in one transaction; [] clears the set.",
+        example: "curl -X PUT $BASE/api/nodes/120/edges/depends_on -H 'content-type: application/json' -d '{\"neighbors\":[121,122]}'",
+    },
+    EndpointDoc {
         method: "GET",
         path: "/api/nodes/{node_id}/neighbors",
         description: "Read incoming, outgoing or both neighbors with edge type names.",
@@ -162,50 +168,8 @@ pub const ENDPOINTS: &[EndpointDoc] = &[
     EndpointDoc {
         method: "POST",
         path: "/api/query",
-        description: "Read-only JSON query over nodes or edges with structural predicates, ordering, paging and field projection.",
+        description: "Read-only JSON query over nodes or edges: structural predicates (nested has_edge), ordering, paging, field projection and inline edge expansion.",
         example: "curl -X POST $BASE/api/query -H 'content-type: application/json' -d '{\"select\":\"nodes\",\"where\":{\"kind\":\"task\",\"not_has_edge\":{\"edge_type\":\"implements\",\"direction\":\"in\"}},\"order\":[{\"field\":\"updated_at\",\"direction\":\"desc\"}],\"fields\":[\"id\",\"kind\",\"name\"],\"limit\":10}'",
-    },
-    EndpointDoc {
-        method: "POST",
-        path: "/api/tasks",
-        description: "Create or upsert a task under a goal or task; parent may be omitted on an upsert.",
-        example: "curl -X POST $BASE/api/tasks -H 'content-type: application/json' -d '{\"name\":\"new task\",\"description\":\"\",\"content\":\"\",\"parent\":119}'",
-    },
-    EndpointDoc {
-        method: "PATCH",
-        path: "/api/tasks/{task_id}",
-        description: "Patch a task's fields, tags, properties or wiring (parent, depends_on, affects).",
-        example: "curl -X PATCH $BASE/api/tasks/120 -H 'content-type: application/json' -d '{\"tags\":[\"phase:p0\"]}'",
-    },
-    EndpointDoc {
-        method: "POST",
-        path: "/api/plans",
-        description: "Create a goal with a task tree, dependencies and wiring in one transaction.",
-        example: "curl -X POST $BASE/api/plans -H 'content-type: application/json' -d '{\"goal\":{\"name\":\"ship\",\"description\":\"\",\"content\":\"\"},\"anchor\":{\"node_id\":1,\"edge_type\":\"belongs_to\"},\"tasks\":[{\"key\":\"a\",\"name\":\"first\",\"description\":\"\",\"content\":\"\"}]}'",
-    },
-    EndpointDoc {
-        method: "POST",
-        path: "/api/changes",
-        description: "Record a landed change: implements task refs and modifies file refs atomically.",
-        example: "curl -X POST $BASE/api/changes -H 'content-type: application/json' -d '{\"commit\":\"abc1234\",\"title\":\"do work\",\"tasks\":[120],\"files\":[]}'",
-    },
-    EndpointDoc {
-        method: "GET",
-        path: "/api/work/pending",
-        description: "All unfinished tasks with done/blocked state and dependencies; fields projects the task shape.",
-        example: "curl '$BASE/api/work/pending?repo=1&limit=20'",
-    },
-    EndpointDoc {
-        method: "GET",
-        path: "/api/work/next",
-        description: "Unfinished tasks whose dependencies are all done; fields projects the task shape.",
-        example: "curl '$BASE/api/work/next?repo=1'",
-    },
-    EndpointDoc {
-        method: "GET",
-        path: "/api/goals/{goal_id}/tree",
-        description: "Goal plus its transitive part_of task tree with status and implementing changes; fields projects the task shape.",
-        example: "curl '$BASE/api/goals/119/tree?limit=100'",
     },
     EndpointDoc {
         method: "GET",
@@ -216,7 +180,7 @@ pub const ENDPOINTS: &[EndpointDoc] = &[
     EndpointDoc {
         method: "GET",
         path: "/api/graph-health",
-        description: "Read-only graph shape report: dead kinds, unused edge types, isolated and unanchored work.",
+        description: "Read-only graph shape report: dead kinds, unused edge types, isolated nodes.",
         example: "curl $BASE/api/graph-health",
     },
     EndpointDoc {

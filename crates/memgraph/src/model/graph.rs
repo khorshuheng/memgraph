@@ -77,6 +77,13 @@ pub struct Edge {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EdgeSetReport {
+    pub added: Vec<i64>,
+    pub removed: Vec<i64>,
+    pub kept: Vec<i64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelationDirection {
     Outgoing,
@@ -97,11 +104,23 @@ pub enum SearchScope {
     Resolved,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReachFilter {
     pub within: Option<i64>,
     pub via: Option<String>,
     pub descend: Option<String>,
+    pub direction: QueryDirection,
+}
+
+impl Default for ReachFilter {
+    fn default() -> Self {
+        Self {
+            within: None,
+            via: None,
+            descend: None,
+            direction: QueryDirection::Incoming,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -163,62 +182,6 @@ pub struct SearchPage {
 pub struct TagUsage {
     pub tag: String,
     pub node_count: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct WorkFilter {
-    pub goal: Option<i64>,
-    pub repo: Option<i64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkStatus {
-    Pending,
-    Blocked,
-    Done,
-}
-
-impl WorkStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            WorkStatus::Pending => "pending",
-            WorkStatus::Blocked => "blocked",
-            WorkStatus::Done => "done",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkRef {
-    pub id: i64,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkDependency {
-    pub id: i64,
-    pub name: String,
-    pub done: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkTask {
-    pub id: i64,
-    pub name: String,
-    pub status: WorkStatus,
-    pub updated_at: String,
-    pub goal_id: Option<i64>,
-    pub goal_name: Option<String>,
-    pub depends_on: Vec<WorkDependency>,
-    pub implemented_by: Vec<WorkRef>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkPage {
-    pub items: Vec<WorkTask>,
-    pub total: i64,
-    pub limit: i64,
-    pub offset: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -288,10 +251,61 @@ pub enum QueryDirection {
     Both,
 }
 
+impl QueryDirection {
+    fn as_str(self) -> &'static str {
+        match self {
+            QueryDirection::Outgoing => "outgoing",
+            QueryDirection::Incoming => "incoming",
+            QueryDirection::Both => "both",
+        }
+    }
+}
+
+impl std::fmt::Display for QueryDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeCondition {
-    pub edge_type: String,
+    pub edge_type: Option<String>,
+    pub resolves: bool,
     pub direction: QueryDirection,
+    pub negate: bool,
+    pub and: Option<Box<EdgeCondition>>,
+}
+
+impl EdgeCondition {
+    pub fn by_type(edge_type: impl Into<String>, direction: QueryDirection) -> Self {
+        Self {
+            edge_type: Some(edge_type.into()),
+            resolves: false,
+            direction,
+            negate: false,
+            and: None,
+        }
+    }
+
+    pub fn any_resolving(direction: QueryDirection) -> Self {
+        Self {
+            edge_type: None,
+            resolves: true,
+            direction,
+            negate: false,
+            and: None,
+        }
+    }
+
+    pub fn with_and(mut self, nested: EdgeCondition) -> Self {
+        self.and = Some(Box::new(nested));
+        self
+    }
+
+    pub fn negated(mut self) -> Self {
+        self.negate = true;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +339,25 @@ pub struct QueryRequest {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
     pub fields: Vec<String>,
+    pub expand: Vec<ExpandEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandEdge {
+    pub direction: QueryDirection,
+    pub edge_type: Option<String>,
+    pub resolves: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpandedEdge {
+    pub node_id: i64,
+    pub direction: RelationDirection,
+    pub edge_type: String,
+    pub edge_properties: serde_json::Value,
+    pub other_id: i64,
+    pub other_kind: String,
+    pub other_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -486,6 +519,7 @@ pub enum ImportConflict {
     #[default]
     Update,
     Skip,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -655,8 +689,6 @@ pub struct GraphHealth {
     pub edge_types: Vec<EdgeTypeUsage>,
     pub isolated_count: i64,
     pub isolated: Vec<IsolatedNode>,
-    pub unanchored_count: i64,
-    pub unanchored: Vec<IsolatedNode>,
 }
 
 impl GraphHealth {
@@ -666,20 +698,6 @@ impl GraphHealth {
 
     pub fn underused_edge_types(&self) -> impl Iterator<Item = &EdgeTypeUsage> {
         self.edge_types.iter().filter(|usage| usage.edge_count <= 1)
-    }
-
-    pub fn summary_line(&self) -> String {
-        format!(
-            "nodes={} edges={} kinds={} (dead={}) edge_types={} (underused={}) isolated_nodes={} unanchored_work={}",
-            self.node_count,
-            self.edge_count,
-            self.kinds.len(),
-            self.dead_kinds().count(),
-            self.edge_types.len(),
-            self.underused_edge_types().count(),
-            self.isolated_count,
-            self.unanchored_count,
-        )
     }
 }
 
@@ -704,33 +722,9 @@ pub struct PendingEdge {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangeDraft {
-    pub commit: String,
-    pub title: String,
-    pub summary: String,
-    pub tasks: Vec<NodeSelector>,
-    pub files: Vec<String>,
-    pub properties: Option<serde_json::Value>,
-    pub tags: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeSelector {
     Id(i64),
     Named { kind: String, name: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskDraft {
-    pub id: i64,
-    pub name: String,
-    pub description: String,
-    pub content: String,
-    pub parent: Option<i64>,
-    pub depends_on: Vec<i64>,
-    pub affects: Vec<i64>,
-    pub properties: Option<serde_json::Value>,
-    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -750,79 +744,4 @@ impl NodePatch {
             && self.tags.is_none()
             && self.properties.is_none()
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TaskPatch {
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub content: Option<String>,
-    pub properties: Option<serde_json::Value>,
-    pub tags: Option<Vec<String>>,
-    pub parent: Option<i64>,
-    pub depends_on: Option<Vec<i64>>,
-    pub affects: Option<Vec<i64>>,
-}
-
-impl TaskPatch {
-    pub fn is_empty(&self) -> bool {
-        self.name.is_none()
-            && self.description.is_none()
-            && self.content.is_none()
-            && self.properties.is_none()
-            && self.tags.is_none()
-            && self.parent.is_none()
-            && self.depends_on.is_none()
-            && self.affects.is_none()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanGoalDraft {
-    pub id: i64,
-    pub name: String,
-    pub description: String,
-    pub content: String,
-    pub properties: Option<serde_json::Value>,
-    pub tags: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanTaskDraft {
-    pub id: i64,
-    pub key: String,
-    pub name: String,
-    pub description: String,
-    pub content: String,
-    pub parent: Option<String>,
-    pub depends_on: Vec<String>,
-    pub affects: Vec<i64>,
-    pub properties: Option<serde_json::Value>,
-    pub tags: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanDraft {
-    pub goal: Option<PlanGoalDraft>,
-    pub goal_id: Option<i64>,
-    pub anchor: Option<PlanAnchorDraft>,
-    pub tasks: Vec<PlanTaskDraft>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanAnchorDraft {
-    pub node_id: i64,
-    pub edge_type: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanTask {
-    pub key: String,
-    pub node: Node,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Plan {
-    pub goal: Option<Node>,
-    pub tasks: Vec<PlanTask>,
 }
