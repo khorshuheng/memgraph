@@ -347,6 +347,7 @@ pub struct ExpandEdge {
     pub direction: QueryDirection,
     pub edge_type: Option<String>,
     pub resolves: bool,
+    pub and: Option<Box<EdgeCondition>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -358,6 +359,7 @@ pub struct ExpandedEdge {
     pub other_id: i64,
     pub other_kind: String,
     pub other_name: String,
+    pub matches: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

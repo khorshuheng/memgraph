@@ -1066,6 +1066,9 @@ impl GraphService {
                     ));
                 }
             }
+            if let Some(nested) = &group.and {
+                Box::pin(self.validate_edge_condition(nested, 1)).await?;
+            }
         }
         let (snapshot, total) = self
             .repository
@@ -1106,22 +1109,25 @@ impl GraphService {
         if !effective.expand.is_empty() {
             let mut by_node: HashMap<i64, Vec<serde_json::Value>> = HashMap::new();
             for edge in snapshot.expanded {
-                by_node
-                    .entry(edge.node_id)
-                    .or_default()
-                    .push(serde_json::json!({
-                        "direction": match edge.direction {
-                            RelationDirection::Outgoing => "outgoing",
-                            RelationDirection::Ingoing => "incoming",
-                        },
-                        "edge_type": edge.edge_type,
-                        "edge_properties": edge.edge_properties,
-                        "node": {
-                            "id": edge.other_id,
-                            "kind": edge.other_kind,
-                            "name": edge.other_name,
-                        },
-                    }));
+                let mut entry = serde_json::json!({
+                    "direction": match edge.direction {
+                        RelationDirection::Outgoing => "outgoing",
+                        RelationDirection::Ingoing => "incoming",
+                    },
+                    "edge_type": edge.edge_type,
+                    "edge_properties": edge.edge_properties,
+                    "node": {
+                        "id": edge.other_id,
+                        "kind": edge.other_kind,
+                        "name": edge.other_name,
+                    },
+                });
+                if let Some(matches) = edge.matches
+                    && let serde_json::Value::Object(map) = &mut entry
+                {
+                    map.insert("matches".to_string(), serde_json::json!(matches));
+                }
+                by_node.entry(edge.node_id).or_default().push(entry);
             }
             let mut dropped = snapshot.dropped;
             for (item, id) in items.iter_mut().zip(item_ids.iter()) {
@@ -2710,11 +2716,13 @@ mod tests {
                         direction: QueryDirection::Outgoing,
                         edge_type: Some("depends_on".to_string()),
                         resolves: false,
+                        and: None,
                     },
                     ExpandEdge {
                         direction: QueryDirection::Incoming,
                         edge_type: Some("implements".to_string()),
                         resolves: false,
+                        and: None,
                     },
                 ],
                 limit: Some(10),
@@ -2748,6 +2756,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expand_reports_the_far_node_condition_per_edge() {
+        let service = service().await;
+        let (_repo, _goal, _other_goal, dependency, _other_task) =
+            repo_goal_task_graph(&service).await;
+        let task_kind = seeded_kind(&service, "task").await;
+        let change_kind = seeded_kind(&service, "change").await;
+        let depends_on = seeded_edge_type(&service, "depends_on").await;
+        let implements = seeded_edge_type(&service, "implements").await;
+
+        let finished_dependency = service
+            .upsert_node(&node(task_kind, "finished dependency", ""))
+            .await
+            .unwrap();
+        let change = service
+            .upsert_node(&node(change_kind, "landed commit", ""))
+            .await
+            .unwrap();
+        service
+            .add_edge(&Edge {
+                source: change.id,
+                destination: finished_dependency.id,
+                edge_type_id: implements,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let dependent = service
+            .upsert_node(&node(task_kind, "dependent task", ""))
+            .await
+            .unwrap();
+        for target in [dependency, finished_dependency.id] {
+            service
+                .add_edge(&Edge {
+                    source: dependent.id,
+                    destination: target,
+                    edge_type_id: depends_on,
+                    created_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let page = service
+            .query(&QueryRequest {
+                kind: Some("task".to_string()),
+                name: Some("dependent task".to_string()),
+                expand: vec![ExpandEdge {
+                    direction: QueryDirection::Outgoing,
+                    edge_type: Some("depends_on".to_string()),
+                    resolves: false,
+                    and: Some(Box::new(EdgeCondition::any_resolving(
+                        QueryDirection::Incoming,
+                    ))),
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let edges = page.items[0]["edges"].as_array().unwrap().clone();
+        assert_eq!(edges.len(), 2, "both dependencies are attached");
+        let flag = |id: i64| {
+            edges
+                .iter()
+                .find(|edge| edge["node"]["id"] == serde_json::json!(id))
+                .and_then(|edge| edge["matches"].as_bool())
+                .expect("matches flag present")
+        };
+        assert!(!flag(dependency), "an unfinished dependency reports false");
+        assert!(
+            flag(finished_dependency.id),
+            "a finished dependency reports true"
+        );
+
+        let plain = service
+            .query(&QueryRequest {
+                kind: Some("task".to_string()),
+                name: Some("dependent task".to_string()),
+                expand: vec![ExpandEdge {
+                    direction: QueryDirection::Outgoing,
+                    edge_type: Some("depends_on".to_string()),
+                    resolves: false,
+                    and: None,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            plain.items[0]["edges"][0].get("matches").is_none(),
+            "no and clause means no flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_an_over_nested_expand_condition() {
+        let service = service().await;
+        let error = service
+            .query(&QueryRequest {
+                expand: vec![ExpandEdge {
+                    direction: QueryDirection::Outgoing,
+                    edge_type: Some("depends_on".to_string()),
+                    resolves: false,
+                    and: Some(Box::new(
+                        EdgeCondition::any_resolving(QueryDirection::Incoming)
+                            .with_and(EdgeCondition::any_resolving(QueryDirection::Incoming)),
+                    )),
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ServiceError::UnprocessableEntity(message) if message.contains("nests one level deep")
+        ));
+    }
+
+    #[tokio::test]
     async fn rejects_invalid_expansions() {
         let service = service().await;
         let error = service
@@ -2756,6 +2882,7 @@ mod tests {
                     direction: QueryDirection::Both,
                     edge_type: Some("bogus".to_string()),
                     resolves: false,
+                    and: None,
                 }],
                 ..Default::default()
             })
@@ -2773,6 +2900,7 @@ mod tests {
                     direction: QueryDirection::Both,
                     edge_type: Some("depends_on".to_string()),
                     resolves: false,
+                    and: None,
                 }],
                 ..Default::default()
             })
@@ -2788,6 +2916,7 @@ mod tests {
                 direction: QueryDirection::Both,
                 edge_type: Some("depends_on".to_string()),
                 resolves: false,
+                and: None,
             };
             MAX_EXPAND_GROUPS + 1
         ];
@@ -2861,6 +2990,7 @@ mod tests {
                     direction: QueryDirection::Outgoing,
                     edge_type: Some("references".to_string()),
                     resolves: false,
+                    and: None,
                 }],
                 ..Default::default()
             })

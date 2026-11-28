@@ -1312,7 +1312,10 @@ pub struct QueryOrderParameters {
                    relative to the result node (both resolves each edge from the side the row \
                    is on). At most 8 groups per query; each row keeps at most 50 expanded edges \
                    and a response at most 1000, with the clipped count reported per row as \
-                   edges_dropped. edge_properties echoes the edge's own JSON properties."
+                   edges_dropped. edge_properties echoes the edge's own JSON properties. \
+                   and is an edge predicate applied to the node at the far end of each edge, \
+                   reported per edge as matches, which is how a dependency list carries its own \
+                   done flags in one call."
 )]
 pub struct ExpandParameters {
     #[serde(default)]
@@ -1321,6 +1324,8 @@ pub struct ExpandParameters {
     pub resolves: bool,
     #[serde(default)]
     pub direction: QueryDirectionParameters,
+    #[serde(default)]
+    pub and: Option<Box<EdgeConditionParameters>>,
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -1415,6 +1420,7 @@ impl From<QueryParameters> for QueryRequest {
                     direction: entry.direction.into(),
                     edge_type: entry.edge_type,
                     resolves: entry.resolves,
+                    and: entry.and.map(|nested| Box::new((*nested).into())),
                 })
                 .collect(),
         }

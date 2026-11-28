@@ -71,6 +71,7 @@ struct ExpandedEdgeRow {
     other_id: i64,
     other_kind: String,
     other_name: String,
+    matches: Option<bool>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -2669,12 +2670,23 @@ fn push_edge_condition(
     depth: usize,
     node: &str,
 ) {
+    builder.push(" AND ");
+    push_edge_expression(builder, condition, negate, depth, node);
+}
+
+fn push_edge_expression(
+    builder: &mut QueryBuilder<Sqlite>,
+    condition: &EdgeCondition,
+    negate: bool,
+    depth: usize,
+    node: &str,
+) {
     let edge = format!("e{depth}");
     let ty = format!("t{depth}");
     builder.push(if negate {
-        " AND NOT EXISTS (SELECT 1 FROM edge "
+        "NOT EXISTS (SELECT 1 FROM edge "
     } else {
-        " AND EXISTS (SELECT 1 FROM edge "
+        "EXISTS (SELECT 1 FROM edge "
     });
     builder.push(&edge);
     builder.push(" JOIN edge_type ");
@@ -3127,24 +3139,32 @@ async fn expanded_edge_rows(
     direction: RelationDirection,
 ) -> Result<Vec<ExpandedEdge>, RepositoryError> {
     let (page_side, other_side) = if outgoing {
-        ("e.source", "e.destination")
+        ("e0.source", "e0.destination")
     } else {
-        ("e.destination", "e.source")
+        ("e0.destination", "e0.source")
     };
     let mut builder = QueryBuilder::new(format!(
-        "SELECT {page_side} AS node_id, t.name AS edge_type, e.properties AS edge_properties, \
-         n.id AS other_id, k.name AS other_kind, n.name AS other_name \
-         FROM edge e JOIN edge_type t ON t.id = e.edge_type_id \
+        "SELECT {page_side} AS node_id, t0.name AS edge_type, e0.properties AS edge_properties, \
+         n.id AS other_id, k.name AS other_kind, n.name AS other_name, "
+    ));
+    match &group.and {
+        Some(nested) => push_edge_expression(&mut builder, nested, nested.negate, 1, "n.id"),
+        None => {
+            builder.push("NULL");
+        }
+    }
+    builder.push(format!(
+        " AS matches FROM edge e0 JOIN edge_type t0 ON t0.id = e0.edge_type_id \
          JOIN node n ON n.id = {other_side} JOIN node_kind k ON k.id = n.kind_id \
          WHERE "
     ));
     match &group.edge_type {
         Some(name) => {
-            builder.push("t.name = ");
+            builder.push("t0.name = ");
             builder.push_bind(name.clone());
         }
         None => {
-            builder.push("t.resolves = 1");
+            builder.push("t0.resolves = 1");
         }
     }
     builder.push(format!(" AND {page_side} IN ("));
@@ -3168,6 +3188,7 @@ async fn expanded_edge_rows(
             other_id: row.other_id,
             other_kind: row.other_kind,
             other_name: row.other_name,
+            matches: row.matches,
         })
         .collect())
 }
