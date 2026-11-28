@@ -2847,6 +2847,38 @@ mod tests {
             plain.items[0]["edges"][0].get("matches").is_none(),
             "no and clause means no flag"
         );
+
+        let named = service
+            .query(&QueryRequest {
+                kind: Some("task".to_string()),
+                name: Some("dependent task".to_string()),
+                expand: vec![ExpandEdge {
+                    direction: QueryDirection::Outgoing,
+                    edge_type: Some("depends_on".to_string()),
+                    resolves: false,
+                    and: Some(Box::new(EdgeCondition::by_type(
+                        "implements",
+                        QueryDirection::Incoming,
+                    ))),
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let named_edges = named.items[0]["edges"].as_array().unwrap().clone();
+        assert_eq!(named_edges.len(), 2);
+        let named_flag = |id: i64| {
+            named_edges
+                .iter()
+                .find(|edge| edge["node"]["id"] == serde_json::json!(id))
+                .and_then(|edge| edge["matches"].as_bool())
+                .expect("matches flag present")
+        };
+        assert!(
+            !named_flag(dependency),
+            "a named nested type binds to the right placeholder in the projection"
+        );
+        assert!(named_flag(finished_dependency.id));
     }
 
     #[tokio::test]
@@ -3006,6 +3038,243 @@ mod tests {
             row["edges_dropped"],
             serde_json::json!(60 - MAX_EXPANDED_EDGES_PER_ROW)
         );
+    }
+
+    #[tokio::test]
+    async fn negated_nested_predicate_selects_ready_work() {
+        let service = service().await;
+        let (_repo, _goal, _other_goal, dependency, _other_task) =
+            repo_goal_task_graph(&service).await;
+        let task_kind = seeded_kind(&service, "task").await;
+        let change_kind = seeded_kind(&service, "change").await;
+        let depends_on = seeded_edge_type(&service, "depends_on").await;
+        let implements = seeded_edge_type(&service, "implements").await;
+
+        let finished = service
+            .upsert_node(&node(task_kind, "finished dependency", ""))
+            .await
+            .unwrap();
+        let change = service
+            .upsert_node(&node(change_kind, "ready-commit", ""))
+            .await
+            .unwrap();
+        service
+            .add_edge(&Edge {
+                source: change.id,
+                destination: finished.id,
+                edge_type_id: implements,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let blocked = service
+            .upsert_node(&node(task_kind, "blocked", ""))
+            .await
+            .unwrap();
+        let ready = service
+            .upsert_node(&node(task_kind, "ready", ""))
+            .await
+            .unwrap();
+        for (source, destination) in [(blocked.id, dependency), (ready.id, finished.id)] {
+            service
+                .add_edge(&Edge {
+                    source,
+                    destination,
+                    edge_type_id: depends_on,
+                    created_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let ready_tasks = service
+            .query(&QueryRequest {
+                kind: Some("task".to_string()),
+                not_has_edge: Some(
+                    EdgeCondition::by_type("depends_on", QueryDirection::Outgoing)
+                        .with_and(EdgeCondition::any_resolving(QueryDirection::Incoming).negated()),
+                ),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<serde_json::Value> = ready_tasks
+            .items
+            .iter()
+            .map(|item| item["id"].clone())
+            .collect();
+        assert!(
+            ids.contains(&serde_json::json!(ready.id)),
+            "a task whose dependencies are all complete is ready"
+        );
+        assert!(
+            !ids.contains(&serde_json::json!(blocked.id)),
+            "a task with an unfinished dependency is not ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_predicate_resolves_the_far_end_in_both_directions() {
+        let service = service().await;
+        let (_repo, _goal, _other_goal, dependency, _other_task) =
+            repo_goal_task_graph(&service).await;
+        let task_kind = seeded_kind(&service, "task").await;
+        let change_kind = seeded_kind(&service, "change").await;
+        let depends_on = seeded_edge_type(&service, "depends_on").await;
+        let implements = seeded_edge_type(&service, "implements").await;
+
+        let dependent = service
+            .upsert_node(&node(task_kind, "dependent", ""))
+            .await
+            .unwrap();
+        service
+            .add_edge(&Edge {
+                source: dependent.id,
+                destination: dependency,
+                edge_type_id: depends_on,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let both = |name: &str| QueryRequest {
+            kind: Some("task".to_string()),
+            name: Some(name.to_string()),
+            has_edge: Some(
+                EdgeCondition::by_type("depends_on", QueryDirection::Both)
+                    .with_and(EdgeCondition::any_resolving(QueryDirection::Incoming).negated()),
+            ),
+            limit: Some(10),
+            ..Default::default()
+        };
+
+        let hit = service.query(&both("build widget")).await.unwrap();
+        assert_eq!(
+            hit.total, 1,
+            "the node at the destination end resolves the far end to the unfinished source"
+        );
+
+        let from_source = service.query(&both("dependent")).await.unwrap();
+        assert_eq!(
+            from_source.total, 1,
+            "the node at the source end resolves the far end to the unfinished destination"
+        );
+
+        let change = service
+            .upsert_node(&node(change_kind, "both-commit", ""))
+            .await
+            .unwrap();
+        service
+            .add_edge(&Edge {
+                source: change.id,
+                destination: dependent.id,
+                edge_type_id: implements,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let misses = service.query(&both("build widget")).await.unwrap();
+        assert_eq!(
+            misses.total, 0,
+            "once the far end is complete the same node no longer matches"
+        );
+    }
+
+    #[tokio::test]
+    async fn replaces_an_incoming_edge_set() {
+        let service = service().await;
+        let (_repo, _goal, _other_goal, task, _other_task) = repo_goal_task_graph(&service).await;
+        let task_kind = seeded_kind(&service, "task").await;
+        let depends_on = seeded_edge_type(&service, "depends_on").await;
+
+        let first = service
+            .upsert_node(&node(task_kind, "first dependent", ""))
+            .await
+            .unwrap();
+        let second = service
+            .upsert_node(&node(task_kind, "second dependent", ""))
+            .await
+            .unwrap();
+        for source in [first.id, second.id] {
+            service
+                .add_edge(&Edge {
+                    source,
+                    destination: task,
+                    edge_type_id: depends_on,
+                    created_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let report = service
+            .replace_edge_set(
+                task,
+                "depends_on",
+                NeighborDirection::Incoming,
+                &[second.id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.kept, vec![second.id]);
+        assert_eq!(report.removed, vec![first.id]);
+        assert!(report.added.is_empty());
+
+        let remaining: Vec<i64> = service
+            .neighbors(task, NeighborDirection::Incoming, Some("depends_on"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|neighbor| neighbor.node.id)
+            .collect();
+        assert_eq!(remaining, vec![second.id]);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_set_keeps_the_properties_of_kept_edges() {
+        let service = service().await;
+        let (_repo, _goal, _other_goal, task, other_task) = repo_goal_task_graph(&service).await;
+        let task_kind = seeded_kind(&service, "task").await;
+        let depends_on = seeded_edge_type(&service, "depends_on").await;
+        let third = service
+            .upsert_node(&node(task_kind, "third", ""))
+            .await
+            .unwrap();
+
+        service
+            .add_edge_with_properties(
+                &Edge {
+                    source: other_task,
+                    destination: task,
+                    edge_type_id: depends_on,
+                    created_at: String::new(),
+                },
+                Some(&serde_json::json!({"note": "keep me"})),
+            )
+            .await
+            .unwrap();
+
+        let report = service
+            .replace_edge_set(
+                other_task,
+                "depends_on",
+                NeighborDirection::Outgoing,
+                &[task, third.id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.kept, vec![task]);
+
+        let kept = service
+            .neighbors(other_task, NeighborDirection::Outgoing, Some("depends_on"))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|neighbor| neighbor.node.id == task)
+            .expect("kept edge");
+        assert_eq!(kept.edge_properties, r#"{"note":"keep me"}"#);
+        assert_eq!(kept.edge_version, 1, "a keep must not rewrite the edge row");
     }
 
     #[tokio::test]

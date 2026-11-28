@@ -1314,8 +1314,9 @@ pub struct QueryOrderParameters {
                    and a response at most 1000, with the clipped count reported per row as \
                    edges_dropped. edge_properties echoes the edge's own JSON properties. \
                    and is an edge predicate applied to the node at the far end of each edge, \
-                   reported per edge as matches, which is how a dependency list carries its own \
-                   done flags in one call."
+                   reported per edge as matches (present only when and is set, and never a \
+                   filter: edges whose matches is false are still returned), which is how a \
+                   dependency list carries its own done flags in one call."
 )]
 pub struct ExpandParameters {
     #[serde(default)]

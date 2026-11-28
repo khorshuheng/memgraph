@@ -168,7 +168,7 @@ pub const ENDPOINTS: &[EndpointDoc] = &[
     EndpointDoc {
         method: "POST",
         path: "/api/query",
-        description: "Read-only JSON query over nodes or edges: structural predicates (nested has_edge), ordering, paging, field projection and inline edge expansion.",
+        description: "Read-only JSON query over nodes or edges: structural predicates (nested has_edge), within/via/descend with direction, ordering, paging, field projection, and inline edge expansion whose and clause is reported per edge as matches (absent when no and is given; it never filters).",
         example: "curl -X POST $BASE/api/query -H 'content-type: application/json' -d '{\"select\":\"nodes\",\"where\":{\"kind\":\"task\",\"not_has_edge\":{\"edge_type\":\"implements\",\"direction\":\"in\"}},\"order\":[{\"field\":\"updated_at\",\"direction\":\"desc\"}],\"fields\":[\"id\",\"kind\",\"name\"],\"limit\":10}'",
     },
     EndpointDoc {
