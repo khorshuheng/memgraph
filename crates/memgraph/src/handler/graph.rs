@@ -1273,6 +1273,36 @@ mod tests {
     }
 
     #[test]
+    fn write_bodies_reject_unknown_keys() {
+        assert!(
+            serde_json::from_str::<CreateNodeParameters>(
+                r#"{"kind_id":1,"name":"n","description":"d","content":"c","bogus":1}"#
+            )
+            .is_err(),
+            "a misspelled key must not be dropped on create"
+        );
+        assert!(
+            serde_json::from_str::<CreateNodeParameters>(
+                r#"{"kind_id":1,"name":"n","description":"d","content":"c","tags":["t"]}"#
+            )
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_str::<CreateEdgeParameters>(
+                r#"{"source":1,"destination":2,"edge_type":"links","edgeType":"links"}"#
+            )
+            .is_err(),
+            "a misspelled key must not be dropped on edge create"
+        );
+        assert!(
+            serde_json::from_str::<CreateEdgeParameters>(
+                r#"{"source":1,"destination":2,"edge_type":"links"}"#
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn query_and_import_reject_unknown_keys() {
         for body in [
             r#"{"where":{"kind":"task","scope":"active"}}"#,

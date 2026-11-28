@@ -191,9 +191,11 @@ impl From<EdgeTypeModel> for EdgeTypeResponse {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 #[schema(
     description = "Tags are trimmed, lowercased and deduplicated; blank tags and more than \
-                   64 tags are rejected."
+                   64 tags are rejected. Unknown fields are rejected, so a misspelled \
+                   properties key fails instead of being dropped."
 )]
 pub struct CreateNodeParameters {
     pub kind_id: i64,
@@ -293,9 +295,11 @@ impl From<NodeSelectorParameters> for NodeSelector {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 #[schema(
     description = "A new edge. Source and destination accept an id or {kind, name}; \
-                   provide exactly one of edge_type_id or edge_type."
+                   provide exactly one of edge_type_id or edge_type. Unknown fields are \
+                   rejected."
 )]
 pub struct CreateEdgeParameters {
     #[schema(value_type = Object)]
