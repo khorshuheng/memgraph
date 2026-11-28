@@ -20,6 +20,7 @@ use crate::model::{
                    declared for the kind; it defaults to open, and a strict kind with no \
                    declarations accepts only {}."
 )]
+#[serde(deny_unknown_fields)]
 pub struct CreateNodeKindParameters {
     pub name: String,
     pub description: String,
@@ -109,6 +110,7 @@ impl From<NodeKindModel> for NodeKindResponse {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateEdgeTypeParameters {
     pub name: String,
     pub description: String,
@@ -734,6 +736,7 @@ impl From<ListNodesParameters> for NodeFilter {
                    strict_properties rejects undeclared property keys; omitted fields keep \
                    the stored value."
 )]
+#[serde(deny_unknown_fields)]
 pub struct PackNodeKindParameters {
     pub name: String,
     #[serde(default)]
@@ -778,6 +781,7 @@ impl PackPropertyType {
     description = "A declared property. indexed=true maintains a single-column expression \
                    index used by exact-match property filters. Keys must not contain a double quote."
 )]
+#[serde(deny_unknown_fields)]
 pub struct PackPropertyParameters {
     pub key: String,
     #[serde(default)]
@@ -811,6 +815,7 @@ impl From<PackNodeKindParameters> for PackNodeKind {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PackEdgeTypeParameters {
     pub name: String,
     #[serde(default)]
@@ -848,6 +853,7 @@ impl From<PackEdgeTypeParameters> for PackEdgeType {
                    keep their stored value, and an empty list clears a constraint. \
                    Nothing is deleted."
 )]
+#[serde(deny_unknown_fields)]
 pub struct ApplyPackParameters {
     #[serde(default)]
     pub node_kinds: Vec<PackNodeKindParameters>,

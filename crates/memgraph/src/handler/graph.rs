@@ -1273,6 +1273,49 @@ mod tests {
     }
 
     #[test]
+    fn vocabulary_bodies_reject_unknown_keys() {
+        assert!(
+            serde_json::from_str::<CreateNodeKindParameters>(
+                r#"{"name":"k","description":"d","strict_property":true}"#
+            )
+            .is_err(),
+            "a typo in strict_properties must not silently leave the kind open"
+        );
+        assert!(
+            serde_json::from_str::<CreateNodeKindParameters>(
+                r#"{"name":"k","description":"d","strict_properties":true}"#
+            )
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_str::<CreateEdgeTypeParameters>(
+                r#"{"name":"e","description":"d","single_outgoing_":true}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ApplyPackParameters>(
+                r#"{"node_kinds":[{"name":"k","strict_property":true}]}"#
+            )
+            .is_err(),
+            "a typo inside a packed kind must not be dropped"
+        );
+        assert!(
+            serde_json::from_str::<ApplyPackParameters>(
+                r#"{"node_kinds":[{"name":"k","strict_properties":true,"properties":[{"key":"p","required":true,"value_type_":"string"}]}]}"#
+            )
+            .is_err(),
+            "a typo inside a declared property must not be dropped"
+        );
+        assert!(
+            serde_json::from_str::<ApplyPackParameters>(
+                r#"{"node_kinds":[{"name":"k","strict_properties":true,"properties":[{"key":"p","required":true,"value_type":"string"}]}],"edge_types":[{"name":"e","acyclic":true}]}"#
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn write_bodies_reject_unknown_keys() {
         assert!(
             serde_json::from_str::<CreateNodeParameters>(
