@@ -53,6 +53,7 @@ pub struct GraphService {
     repository: Arc<dyn GraphRepository>,
     paging: PagingConfig,
     embedding: Option<Arc<EmbeddingRuntime>>,
+    default_mode: SearchMode,
 }
 
 impl GraphService {
@@ -61,7 +62,17 @@ impl GraphService {
             repository,
             paging,
             embedding: None,
+            default_mode: SearchMode::All,
         }
+    }
+
+    pub fn with_default_mode(mut self, mode: SearchMode) -> Self {
+        self.default_mode = mode;
+        self
+    }
+
+    pub fn default_search_mode(&self) -> SearchMode {
+        self.default_mode
     }
 
     pub fn with_embedding(mut self, embedding: Option<Arc<EmbeddingRuntime>>) -> Self {
@@ -734,28 +745,56 @@ impl GraphService {
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> Result<SearchPage, ServiceError> {
-        let text = filter
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
+        let text = trimmed(filter.text.as_deref());
+        let semantic = trimmed(filter.semantic_text.as_deref());
         let tags = normalize_tags(&filter.tags)?;
-        if text.is_none() && tags.is_empty() {
+        if text.is_none() && semantic.is_none() && tags.is_empty() {
             return Err(ServiceError::UnprocessableEntity(
-                "provide q or at least one tag".to_string(),
+                "provide q, semantic_q or at least one tag".to_string(),
+            ));
+        }
+        if let Some(semantic) = semantic
+            && !has_words(semantic)
+        {
+            return Err(ServiceError::UnprocessableEntity(
+                "semantic_q does not contain any searchable term".to_string(),
             ));
         }
         let vector_only = filter.mode == SearchMode::Vector;
-        if vector_only && text.is_none() {
+        let vector_text = semantic.or(text);
+        if vector_only && vector_text.is_none() {
             return Err(ServiceError::UnprocessableEntity(
-                "mode=vector requires q".to_string(),
+                "mode=vector requires q or semantic_q".to_string(),
+            ));
+        }
+        if vector_only && self.embedding.is_none() {
+            return Err(ServiceError::UnprocessableEntity(
+                "mode=vector requires [embedding] to be configured".to_string(),
+            ));
+        }
+        if filter.mode == SearchMode::Phrase {
+            if text.is_none() {
+                return Err(ServiceError::UnprocessableEntity(
+                    "mode=phrase requires q".to_string(),
+                ));
+            }
+            if semantic.is_some() {
+                return Err(ServiceError::UnprocessableEntity(
+                    "mode=phrase does not use semantic_q".to_string(),
+                ));
+            }
+        }
+        if semantic.is_some() && text.is_none() && self.embedding.is_none() {
+            return Err(ServiceError::UnprocessableEntity(
+                "semantic_q requires [embedding] to be configured".to_string(),
             ));
         }
         let expression = match filter.mode {
             SearchMode::Vector => None,
             mode => text.and_then(|text| fts_expression(text, mode)),
         };
-        if expression.is_none() && tags.is_empty() && !vector_only {
+        let text_has_words = text.is_some_and(has_words);
+        if expression.is_none() && tags.is_empty() && semantic.is_none() && !text_has_words {
             return Err(ServiceError::UnprocessableEntity(
                 "q does not contain any searchable term".to_string(),
             ));
@@ -770,7 +809,7 @@ impl GraphService {
         let (vector, degraded) = if filter.mode == SearchMode::Phrase {
             (None, false)
         } else {
-            self.query_vector(text, vector_only).await?
+            self.query_vector(vector_text, vector_only).await?
         };
         let mut effective = filter.clone();
         effective.tags = tags;
@@ -1085,17 +1124,26 @@ impl GraphService {
         if let Some(since) = &request.since {
             request.since = Some(validate_since(since)?);
         }
-        let text = request
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
+        let text = trimmed(request.text.as_deref());
+        let semantic = trimmed(request.semantic_text.as_deref());
+        if let Some(semantic) = semantic
+            && !has_words(semantic)
+        {
+            return Err(ServiceError::UnprocessableEntity(
+                "semantic_q does not contain any searchable term".to_string(),
+            ));
+        }
+        let vector_text = semantic.or(text);
         request.fts_expression = match text {
-            Some(text) => Some(fts_expression(text, request.text_mode).ok_or_else(|| {
-                ServiceError::UnprocessableEntity(
-                    "q does not contain any searchable term".to_string(),
-                )
-            })?),
+            Some(text) => match fts_expression(text, request.text_mode) {
+                Some(expression) => Some(expression),
+                None if semantic.is_some() => None,
+                None => {
+                    return Err(ServiceError::UnprocessableEntity(
+                        "q does not contain any searchable term".to_string(),
+                    ));
+                }
+            },
             None => None,
         };
         if request.select == QuerySelect::Edges {
@@ -1113,16 +1161,33 @@ impl GraphService {
         let vector_only = request.text_mode == SearchMode::Vector;
         if vector_only {
             request.fts_expression = None;
+            if vector_text.is_none() {
+                return Err(ServiceError::UnprocessableEntity(
+                    "mode=vector requires q or semantic_q".to_string(),
+                ));
+            }
         }
-        let text = request
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
+        if request.text_mode == SearchMode::Phrase {
+            if text.is_none() {
+                return Err(ServiceError::UnprocessableEntity(
+                    "mode=phrase requires q".to_string(),
+                ));
+            }
+            if semantic.is_some() {
+                return Err(ServiceError::UnprocessableEntity(
+                    "mode=phrase does not use semantic_q".to_string(),
+                ));
+            }
+        }
+        if semantic.is_some() && text.is_none() && self.embedding.is_none() {
+            return Err(ServiceError::UnprocessableEntity(
+                "semantic_q requires [embedding] to be configured".to_string(),
+            ));
+        }
         let (vector, degraded) = if request.text_mode == SearchMode::Phrase {
             (None, false)
         } else {
-            self.query_vector(text, vector_only).await?
+            self.query_vector(vector_text, vector_only).await?
         };
         request.vector = vector;
         match request.select {
@@ -1800,6 +1865,14 @@ fn normalize_import_ref(reference: &ImportRef) -> Result<ImportRef, ServiceError
             })
         }
     }
+}
+
+fn trimmed(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn has_words(text: &str) -> bool {
+    !fts_terms(text).is_empty()
 }
 
 fn embedding_error(error: EmbeddingError) -> ServiceError {
@@ -8271,6 +8344,305 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the node was not re-embedded after the update");
+    }
+
+    #[tokio::test]
+    async fn semantic_q_drives_the_vector_side_while_q_drives_text() {
+        let (service, repository, mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&service).await;
+        let text_match = repository
+            .upsert_node_with_tags(&described_node(kind_id, "alpha", ""), &[], None)
+            .await
+            .unwrap();
+        let semantic_match = repository
+            .upsert_node_with_tags(&described_node(kind_id, "beta", ""), &[], None)
+            .await
+            .unwrap();
+        service
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+        let before = mock.seen().len();
+
+        let page = service
+            .search(
+                &SearchFilter {
+                    text: Some("alpha".to_string()),
+                    semantic_text: Some("beta".to_string()),
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            mock.seen()[before..]
+                .iter()
+                .any(|input| input.contains("beta")),
+            "the vector side must embed semantic_q, not q"
+        );
+        let ids: Vec<i64> = page.hits.iter().map(|hit| hit.node.id).collect();
+        assert!(ids.contains(&text_match.id), "q still feeds the text list");
+        assert!(
+            ids.contains(&semantic_match.id),
+            "semantic_q adds its nearest node"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_query_without_searchable_terms_never_returns_the_whole_graph() {
+        let service = service().await;
+        let kind_id = seed_person(&service).await;
+        service
+            .create_node(&described_node(kind_id, "alpha", ""), &[])
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            service
+                .search(&search_args(Some("!!!"), &[]), false, None, None)
+                .await,
+            Err(ServiceError::UnprocessableEntity(_))
+        ));
+
+        let tagged = service
+            .search(&search_args(None, &["probe"]), false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            tagged.total, 0,
+            "a tag filter still lists, it does not match"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wordless_semantic_q_is_refused() {
+        let (service, _repository, _mock) = service_with_embedding(false).await;
+        assert!(matches!(
+            service
+                .search(
+                    &SearchFilter {
+                        semantic_text: Some("!!!".to_string()),
+                        ..Default::default()
+                    },
+                    false,
+                    None,
+                    None,
+                )
+                .await,
+            Err(ServiceError::UnprocessableEntity(_))
+        ));
+        assert!(matches!(
+            service
+                .query(&QueryRequest {
+                    semantic_text: Some("!!!".to_string()),
+                    ..Default::default()
+                })
+                .await,
+            Err(ServiceError::UnprocessableEntity(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn semantic_q_alone_is_a_valid_query() {
+        let (service, repository, _mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&service).await;
+        repository
+            .upsert_node_with_tags(&described_node(kind_id, "alpha", ""), &[], None)
+            .await
+            .unwrap();
+        repository
+            .upsert_node_with_tags(&described_node(kind_id, "beta", ""), &[], None)
+            .await
+            .unwrap();
+        service
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+
+        let page = service
+            .search(
+                &SearchFilter {
+                    semantic_text: Some("alpha".to_string()),
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+
+        let vector = service
+            .search(
+                &SearchFilter {
+                    semantic_text: Some("alpha".to_string()),
+                    mode: SearchMode::Vector,
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(vector.total, 2);
+
+        assert!(matches!(
+            service
+                .search(
+                    &SearchFilter {
+                        mode: SearchMode::Vector,
+                        ..Default::default()
+                    },
+                    false,
+                    None,
+                    None,
+                )
+                .await,
+            Err(ServiceError::UnprocessableEntity(_))
+        ));
+        assert!(matches!(
+            service
+                .search(
+                    &SearchFilter {
+                        text: Some("alpha".to_string()),
+                        mode: SearchMode::Phrase,
+                        ..Default::default()
+                    },
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .total,
+            1
+        ));
+    }
+
+    async fn top_hit_with_weights(text_weight: f64, vector_weight: f64) -> String {
+        let pool = create_sqlite_pool(&crate::config::DatabaseConfig {
+            path: ":memory:".to_string(),
+            max_connections: 1,
+        })
+        .await
+        .unwrap();
+        migrate(&pool).await.unwrap();
+        let repository: Arc<dyn GraphRepository> =
+            Arc::new(SqliteGraphRepository::new(pool).with_search_weights(
+                crate::repository::graph::SearchWeights {
+                    rrf_k: 60.0,
+                    text: text_weight,
+                    vector: vector_weight,
+                },
+            ));
+        let kind_id = repository
+            .create_node_kind(&node_kind("person"))
+            .await
+            .unwrap()
+            .id;
+        for name in ["alpha zulu", "beta"] {
+            repository
+                .upsert_node_with_tags(&described_node(kind_id, name, ""), &[], None)
+                .await
+                .unwrap();
+        }
+        let client: Arc<dyn crate::embedding::EmbeddingClient> = Arc::new(MarkerEmbedder);
+        let runtime = crate::embedding::EmbeddingRuntime::new(
+            repository.clone(),
+            client,
+            mock_embedding_config(),
+        );
+        let service = GraphService::new(repository.clone(), crate::config::PagingConfig::default())
+            .with_embedding(Some(runtime));
+        service
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+        service
+            .search(&search_args(Some("alpha"), &[]), false, None, None)
+            .await
+            .unwrap()
+            .hits[0]
+            .node
+            .name
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn search_weights_shift_the_fusion() {
+        assert_eq!(
+            top_hit_with_weights(1.0, 0.0).await,
+            "alpha zulu",
+            "text only: only the lexical list decides"
+        );
+        assert_eq!(
+            top_hit_with_weights(0.0, 1.0).await,
+            "beta",
+            "vector only: only the embedding list decides"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_vector_cache_notices_new_embeddings() {
+        let (service, repository, _mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&service).await;
+        repository
+            .upsert_node_with_tags(&described_node(kind_id, "alpha", ""), &[], None)
+            .await
+            .unwrap();
+        service
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+
+        let before = service
+            .search(
+                &SearchFilter {
+                    text: Some("alpha".to_string()),
+                    mode: SearchMode::Vector,
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(before.total, 1);
+
+        let late = repository
+            .upsert_node_with_tags(&described_node(kind_id, "beta", ""), &[], None)
+            .await
+            .unwrap();
+        service
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+
+        let after = service
+            .search(
+                &SearchFilter {
+                    text: Some("alpha".to_string()),
+                    mode: SearchMode::Vector,
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after.total, 2,
+            "the cached matrix must be invalidated on write"
+        );
+        assert!(after.hits.iter().any(|hit| hit.node.id == late.id));
     }
 
     #[tokio::test]

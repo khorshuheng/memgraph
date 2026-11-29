@@ -1129,6 +1129,7 @@ impl<'a> From<&'a QueryRequest> for SearchFilter {
     fn from(request: &'a QueryRequest) -> Self {
         Self {
             text: request.text.clone(),
+            semantic_text: request.semantic_text.clone(),
             mode: request.text_mode,
             kind: request.kind.clone(),
             scope: request.scope,
@@ -1182,6 +1183,7 @@ fn split_field_list(raw: Option<&str>) -> Result<Vec<String>, String> {
 #[into_params(parameter_in = Query)]
 pub struct SearchParameters {
     pub q: Option<String>,
+    pub semantic_q: Option<String>,
     pub kind: Option<String>,
     pub scope: Option<SearchScope>,
     pub mode: Option<SearchModeParameters>,
@@ -1194,10 +1196,11 @@ pub struct SearchParameters {
 }
 
 impl SearchParameters {
-    pub fn filter(&self) -> Result<SearchFilter, String> {
+    pub fn filter(&self, default_mode: SearchModeModel) -> Result<SearchFilter, String> {
         Ok(SearchFilter {
             text: self.q.clone(),
-            mode: self.mode.unwrap_or_default().into(),
+            semantic_text: self.semantic_q.clone(),
+            mode: self.mode.map(Into::into).unwrap_or(default_mode),
             kind: self.kind.clone(),
             scope: self.scope.map(Into::into).unwrap_or(SearchScopeModel::All),
             tags: self.tag_list(),
@@ -1443,6 +1446,7 @@ pub struct QueryWhereParameters {
     pub name: Option<String>,
     pub name_contains: Option<String>,
     pub q: Option<String>,
+    pub semantic_q: Option<String>,
     pub mode: Option<SearchModeParameters>,
     pub scope: Option<SearchScope>,
     #[serde(default)]
@@ -1468,6 +1472,7 @@ pub struct QueryWhereParameters {
                    scope, tags, properties, has_edge, not_has_edge and within/via/descend/\
                    direction; select=edges supports edge_type, source, destination and since. \
                    q is full text: terms of four or more characters also match as prefixes, \
+                   semantic_q is a separate query for the vector side only, \
                    multi-term q is ANDed unless mode=any, a quoted run is a phrase, and \
                    mode=vector uses only the embedding index; with [embedding] configured q is \
                    also embedded and the vector ranking is fused with the text rankings. A node \
@@ -1493,8 +1498,9 @@ pub struct QueryParameters {
     pub expand: Vec<ExpandParameters>,
 }
 
-impl From<QueryParameters> for QueryRequest {
-    fn from(params: QueryParameters) -> Self {
+impl QueryParameters {
+    pub fn into_request(self, default_mode: SearchModeModel) -> QueryRequest {
+        let params = self;
         let filter = params.filter;
         QueryRequest {
             select: params.select.into(),
@@ -1506,7 +1512,8 @@ impl From<QueryParameters> for QueryRequest {
                 .map(Into::into)
                 .unwrap_or(SearchScopeModel::All),
             text: filter.q,
-            text_mode: filter.mode.unwrap_or_default().into(),
+            semantic_text: filter.semantic_q,
+            text_mode: filter.mode.map(Into::into).unwrap_or(default_mode),
             fts_expression: None,
             vector: None,
             tags: filter.tags,
@@ -1687,5 +1694,50 @@ impl FillNames for GraphExportResponse {
                 edge.edge_type = edge_type.clone();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::SearchMode as SearchModeModel;
+
+    use super::*;
+
+    #[test]
+    fn the_configured_default_mode_applies_when_mode_is_omitted() {
+        let params = SearchParameters {
+            q: Some("retry".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            params.filter(SearchModeModel::Any).unwrap().mode,
+            SearchModeModel::Any
+        );
+        let explicit = SearchParameters {
+            q: Some("retry".to_string()),
+            mode: Some(SearchModeParameters::Phrase),
+            ..Default::default()
+        };
+        assert_eq!(
+            explicit.filter(SearchModeModel::Any).unwrap().mode,
+            SearchModeModel::Phrase,
+            "an explicit mode wins over the configured default"
+        );
+    }
+
+    #[test]
+    fn semantic_q_survives_both_conversions() {
+        let params: SearchParameters =
+            serde_json::from_str(r#"{"q":"alpha","semantic_q":"beta"}"#).unwrap();
+        let filter = params.filter(SearchModeModel::All).unwrap();
+        assert_eq!(filter.text.as_deref(), Some("alpha"));
+        assert_eq!(filter.semantic_text.as_deref(), Some("beta"));
+
+        let query: QueryParameters =
+            serde_json::from_str(r#"{"where":{"q":"alpha","semantic_q":"beta"}}"#).unwrap();
+        let request = query.into_request(SearchModeModel::All);
+        assert_eq!(request.text.as_deref(), Some("alpha"));
+        assert_eq!(request.semantic_text.as_deref(), Some("beta"));
+        assert_eq!(request.text_mode, SearchModeModel::All);
     }
 }

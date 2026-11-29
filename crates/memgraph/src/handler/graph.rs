@@ -23,7 +23,6 @@ use crate::{
     },
     model::{
         Edge, EdgeFilter, EdgeType, ImportDraft, Node, NodeFilter, NodeKind, NodePatch, PackDraft,
-        QueryRequest,
     },
     state::AppState,
 };
@@ -845,7 +844,9 @@ pub async fn search(
     State(state): State<AppState>,
     Query(params): Query<SearchParameters>,
 ) -> Result<ApiSuccess<SearchResponse>, ApiError> {
-    let filter = params.filter().map_err(ApiError::unprocessable)?;
+    let filter = params
+        .filter(state.graph_service.default_search_mode())
+        .map_err(ApiError::unprocessable)?;
     let fields = params.field_list().map_err(ApiError::unprocessable)?;
     validate_projection(&fields)?;
     let page = state
@@ -911,7 +912,7 @@ pub async fn query(
     State(state): State<AppState>,
     Json(params): Json<QueryParameters>,
 ) -> Result<ApiSuccess<QueryResponse>, ApiError> {
-    let request: QueryRequest = params.into();
+    let request = params.into_request(state.graph_service.default_search_mode());
     let page = state.graph_service.query(&request).await?;
     Ok(ApiSuccess {
         status: StatusCode::OK,
@@ -978,6 +979,7 @@ mod tests {
                 max_connections: 1,
             },
             paging: PagingConfig::default(),
+            search: crate::config::SearchConfig::default(),
             embedding: crate::config::EmbeddingConfig::default(),
         })
         .await

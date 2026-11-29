@@ -19,6 +19,12 @@ max_connections = 5
 default_limit = 20
 max_limit = 100
 
+[search]
+default_mode = "all"
+rrf_k = 60
+text_weight = 1.0
+vector_weight = 0.5
+
 [embedding]
 enabled = false
 base_url = "http://127.0.0.1:11434/v1"
@@ -62,6 +68,89 @@ impl Default for PagingConfig {
             default_limit: 20,
             max_limit: 100,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchModeSetting {
+    #[default]
+    All,
+    Any,
+    Phrase,
+    Vector,
+}
+
+impl From<SearchModeSetting> for crate::model::SearchMode {
+    fn from(mode: SearchModeSetting) -> Self {
+        match mode {
+            SearchModeSetting::All => crate::model::SearchMode::All,
+            SearchModeSetting::Any => crate::model::SearchMode::Any,
+            SearchModeSetting::Phrase => crate::model::SearchMode::Phrase,
+            SearchModeSetting::Vector => crate::model::SearchMode::Vector,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SearchConfig {
+    #[serde(default)]
+    pub default_mode: SearchModeSetting,
+    #[serde(default = "default_rrf_k")]
+    pub rrf_k: f64,
+    #[serde(default = "default_text_weight")]
+    pub text_weight: f64,
+    #[serde(default = "default_vector_weight")]
+    pub vector_weight: f64,
+}
+
+fn default_rrf_k() -> f64 {
+    60.0
+}
+
+fn default_text_weight() -> f64 {
+    1.0
+}
+
+fn default_vector_weight() -> f64 {
+    0.5
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            default_mode: SearchModeSetting::All,
+            rrf_k: default_rrf_k(),
+            text_weight: default_text_weight(),
+            vector_weight: default_vector_weight(),
+        }
+    }
+}
+
+impl SearchConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.rrf_k.is_finite() || self.rrf_k < 1.0 {
+            return Err(format!(
+                "search.rrf_k must be a finite number of at least 1, got {}",
+                self.rrf_k
+            ));
+        }
+        for (name, weight) in [
+            ("search.text_weight", self.text_weight),
+            ("search.vector_weight", self.vector_weight),
+        ] {
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(format!(
+                    "{name} must be a finite number of at least 0, got {weight}"
+                ));
+            }
+        }
+        if self.text_weight == 0.0 && self.vector_weight == 0.0 {
+            return Err(
+                "search.text_weight and search.vector_weight must not both be zero".to_string(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -161,6 +250,8 @@ pub struct AppConfig {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub paging: PagingConfig,
+    #[serde(default)]
+    pub search: SearchConfig,
     #[serde(default)]
     pub embedding: EmbeddingConfig,
 }

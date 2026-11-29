@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use sqlx::sqlite::Sqlite;
@@ -30,7 +31,6 @@ const NODE_COLUMNS_QUALIFIED: &str =
 const IDEMPOTENCY_RESPONSE_VERSION: i64 = 2;
 const MAX_EXPORT_NODES: i64 = 50_000;
 const MAX_EXPORT_EDGES: i64 = 200_000;
-const RRF_K: f64 = 60.0;
 const RRF_NAME_WEIGHT: f64 = 10.0;
 const RRF_DESCRIPTION_WEIGHT: f64 = 4.0;
 const RRF_CONTENT_WEIGHT: f64 = 1.0;
@@ -312,11 +312,72 @@ pub trait GraphRepository: Send + Sync {
 #[derive(Clone)]
 pub struct SqliteGraphRepository {
     pool: SqlitePool,
+    weights: SearchWeights,
+    vectors: Arc<std::sync::Mutex<Option<Arc<VectorMatrix>>>>,
 }
 
 impl SqliteGraphRepository {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            weights: SearchWeights::default(),
+            vectors: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    pub fn with_search_weights(mut self, weights: SearchWeights) -> Self {
+        self.weights = weights;
+        self
+    }
+
+    fn invalidate_vectors(&self) {
+        if let Ok(mut cached) = self.vectors.lock() {
+            *cached = None;
+        }
+    }
+
+    async fn vector_matrix(
+        &self,
+        connection: &mut SqliteConnection,
+        model: &str,
+    ) -> Result<Arc<VectorMatrix>, RepositoryError> {
+        if let Ok(cached) = self.vectors.lock()
+            && let Some(matrix) = cached.as_ref()
+            && matrix.model == model
+        {
+            return Ok(Arc::clone(matrix));
+        }
+        let rows = sqlx::query_as::<_, StoredEmbedding>(
+            "SELECT node_id, dimensions, vector, source_hash FROM node_embedding \
+             WHERE model = ? LIMIT ?",
+        )
+        .bind(model)
+        .bind(MAX_EMBEDDING_ROWS + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+        if rows.len() as i64 > MAX_EMBEDDING_ROWS {
+            return Err(RepositoryError::ContractViolation(format!(
+                "a brute-force vector scan covers at most {MAX_EMBEDDING_ROWS} nodes"
+            )));
+        }
+        let matrix = Arc::new(VectorMatrix::new(model, rows));
+        if matrix.bytes() <= MAX_VECTOR_CACHE_BYTES
+            && let Ok(mut cached) = self.vectors.lock()
+        {
+            *cached = Some(Arc::clone(&matrix));
+        }
+        Ok(matrix)
+    }
+
+    async fn vector_ranking(
+        &self,
+        connection: &mut SqliteConnection,
+        model: &str,
+        query: &[f32],
+        depth: usize,
+    ) -> Result<Vec<(i64, i64)>, RepositoryError> {
+        let matrix = self.vector_matrix(connection, model).await?;
+        Ok(matrix.rank(query, depth))
     }
 
     async fn update_node_once(
@@ -641,6 +702,7 @@ impl GraphRepository for SqliteGraphRepository {
     }
 
     async fn delete_node(&self, id: i64) -> Result<bool, RepositoryError> {
+        self.invalidate_vectors();
         let result = sqlx::query("DELETE FROM node WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -1176,7 +1238,28 @@ impl GraphRepository for SqliteGraphRepository {
             .execute(&mut *connection)
             .await
             .map_err(RepositoryError::from)?;
-        match query_nodes_items(&mut connection, query, limit, offset).await {
+        let ranks = match &query.vector {
+            Some(vector) => Some(
+                self.vector_ranking(
+                    &mut connection,
+                    &vector.model,
+                    &vector.vector,
+                    vector_depth(limit),
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        match query_nodes_items(
+            &mut connection,
+            query,
+            ranks.as_deref(),
+            &self.weights,
+            limit,
+            offset,
+        )
+        .await
+        {
             Ok(result) => {
                 if let Err(error) = sqlx::query("COMMIT").execute(&mut *connection).await {
                     let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
@@ -1282,7 +1365,7 @@ impl GraphRepository for SqliteGraphRepository {
         let mut transaction = self.pool.begin().await?;
         let ranks = match &filter.vector {
             Some(vector) => Some(
-                rank_embeddings(
+                self.vector_ranking(
                     &mut transaction,
                     &vector.model,
                     &vector.vector,
@@ -1296,7 +1379,11 @@ impl GraphRepository for SqliteGraphRepository {
             fts: fts_expression,
             vector: ranks.as_deref(),
         };
-        if ranking.is_empty() && filter.vector.is_some() {
+        let queried = fts_expression.is_some()
+            || filter.text.is_some()
+            || filter.semantic_text.is_some()
+            || filter.vector.is_some();
+        if ranking.is_empty() && queried {
             return Ok(SearchPage {
                 hits: Vec::new(),
                 total: 0,
@@ -1323,7 +1410,7 @@ impl GraphRepository for SqliteGraphRepository {
         let rows = {
             let mut builder = QueryBuilder::new("");
             push_ranking_ctes(&mut builder, &ranking, true);
-            builder.push(search_page_sql(&ranking));
+            builder.push(search_page_sql(&ranking, &self.weights));
             push_search_conditions(&mut builder, filter);
             builder.push(if ranking.is_empty() {
                 " ORDER BY n.updated_at DESC, n.id DESC LIMIT "
@@ -1404,6 +1491,7 @@ impl GraphRepository for SqliteGraphRepository {
         .bind(source_hash)
         .execute(&self.pool)
         .await?;
+        self.invalidate_vectors();
         Ok(())
     }
 
@@ -3113,24 +3201,14 @@ async fn node_property_map(
 async fn query_nodes_items(
     connection: &mut SqliteConnection,
     query: &QueryRequest,
+    ranks: Option<&[(i64, i64)]>,
+    weights: &SearchWeights,
     limit: i64,
     offset: i64,
 ) -> Result<(NodeQuerySnapshot, i64), RepositoryError> {
-    let ranks = match &query.vector {
-        Some(vector) => Some(
-            rank_embeddings(
-                connection,
-                &vector.model,
-                &vector.vector,
-                vector_depth(limit),
-            )
-            .await?,
-        ),
-        None => None,
-    };
     let ranking = Ranking {
         fts: query.fts_expression.as_deref(),
-        vector: ranks.as_deref(),
+        vector: ranks,
     };
     if ranking.is_empty() && query.vector.is_some() {
         return Ok((
@@ -3161,7 +3239,10 @@ async fn query_nodes_items(
          n.created_at, n.updated_at",
     );
     if !ranking.is_empty() {
-        page.push(format!(", {} AS score", search_score_expression(&ranking)));
+        page.push(format!(
+            ", {} AS score",
+            search_score_expression(&ranking, weights)
+        ));
     }
     page.push(" FROM node n JOIN node_kind k ON k.id = n.kind_id");
     if ranking.fts.is_some() {
@@ -3506,50 +3587,76 @@ async fn replace_edge_set_items(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchWeights {
+    pub rrf_k: f64,
+    pub text: f64,
+    pub vector: f64,
+}
+
+impl Default for SearchWeights {
+    fn default() -> Self {
+        Self {
+            rrf_k: 60.0,
+            text: 1.0,
+            vector: 1.0,
+        }
+    }
+}
+
+const MAX_VECTOR_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+struct VectorMatrix {
+    model: String,
+    rows: Vec<(i64, Vec<f32>)>,
+}
+
+impl VectorMatrix {
+    fn new(model: &str, rows: Vec<StoredEmbedding>) -> Self {
+        Self {
+            model: model.to_string(),
+            rows: rows
+                .into_iter()
+                .map(|row| (row.node_id, decode_vector(&row.vector)))
+                .collect(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|(_, vector)| vector.len() * std::mem::size_of::<f32>())
+            .sum()
+    }
+
+    fn rank(&self, query: &[f32], depth: usize) -> Vec<(i64, i64)> {
+        let mut scored: Vec<(f32, i64)> = self
+            .rows
+            .iter()
+            .filter(|(_, vector)| vector.len() == query.len())
+            .map(|(node_id, vector)| (dot(query, vector), *node_id))
+            .collect();
+        scored.sort_by(|left, right| {
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(left.1.cmp(&right.1))
+        });
+        scored.truncate(depth.max(1));
+        scored
+            .into_iter()
+            .enumerate()
+            .map(|(index, (_, node_id))| (node_id, index as i64 + 1))
+            .collect()
+    }
+}
+
 pub(crate) const MAX_EXPANDED_EDGES_PER_ROW: usize = 50;
 pub(crate) const MAX_EXPANDED_EDGES_PER_PAGE: usize = 1000;
 
 fn vector_depth(limit: i64) -> usize {
     ((limit.max(1) as usize) * 10).clamp(100, 500)
-}
-
-async fn rank_embeddings(
-    connection: &mut SqliteConnection,
-    model: &str,
-    query: &[f32],
-    depth: usize,
-) -> Result<Vec<(i64, i64)>, RepositoryError> {
-    let rows = sqlx::query_as::<_, StoredEmbedding>(
-        "SELECT node_id, dimensions, vector, source_hash FROM node_embedding \
-         WHERE model = ? LIMIT ?",
-    )
-    .bind(model)
-    .bind(MAX_EMBEDDING_ROWS + 1)
-    .fetch_all(&mut *connection)
-    .await?;
-    if rows.len() as i64 > MAX_EMBEDDING_ROWS {
-        return Err(RepositoryError::ContractViolation(format!(
-            "a brute-force vector scan covers at most {MAX_EMBEDDING_ROWS} nodes"
-        )));
-    }
-    let mut scored: Vec<(f32, i64)> = rows
-        .into_iter()
-        .filter(|row| row.dimensions as usize == query.len())
-        .map(|row| (dot(query, &decode_vector(&row.vector)), row.node_id))
-        .collect();
-    scored.sort_by(|left, right| {
-        right
-            .0
-            .partial_cmp(&left.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(left.1.cmp(&right.1))
-    });
-    scored.truncate(depth.max(1));
-    Ok(scored
-        .into_iter()
-        .enumerate()
-        .map(|(index, (_, node_id))| (node_id, index as i64 + 1))
-        .collect())
 }
 
 fn push_reach_cte(builder: &mut QueryBuilder<Sqlite>, reach: &ReachFilter) {
@@ -3664,17 +3771,20 @@ fn push_query_ctes(
 
 const RRF_MISSING_RANK: i64 = 1_000_000;
 
-fn search_score_expression(ranking: &Ranking) -> String {
+fn search_score_expression(ranking: &Ranking, weights: &SearchWeights) -> String {
+    let k = format!("{:.1}", weights.rrf_k);
     let mut terms: Vec<String> = Vec::new();
     if ranking.fts.is_some() {
         terms.push(format!(
-            "1.0 / ({RRF_K} + min(coalesce(exact_matches.ranking, {RRF_MISSING_RANK}), \
-             coalesce(stemmed_matches.ranking, {RRF_MISSING_RANK})))"
+            "{:.6} / ({k} + min(coalesce(exact_matches.ranking, {RRF_MISSING_RANK}), \
+             coalesce(stemmed_matches.ranking, {RRF_MISSING_RANK})))",
+            weights.text
         ));
     }
     if ranking.vector.is_some() {
         terms.push(format!(
-            "coalesce(1.0 / ({RRF_K} + vector_matches.ranking), 0.0)"
+            "coalesce({:.6} / ({k} + vector_matches.ranking), 0.0)",
+            weights.vector
         ));
     }
     terms.join(" + ")
@@ -3712,7 +3822,7 @@ fn search_count_sql(has_fts: bool, has_vector: bool) -> String {
     sql
 }
 
-fn search_page_sql(ranking: &Ranking) -> String {
+fn search_page_sql(ranking: &Ranking, weights: &SearchWeights) -> String {
     if ranking.is_empty() {
         return format!(
             "SELECT {NODE_COLUMNS_QUALIFIED}, 0.0 AS score FROM node n \
@@ -3722,7 +3832,7 @@ fn search_page_sql(ranking: &Ranking) -> String {
     let mut sql = format!(
         "SELECT {NODE_COLUMNS_QUALIFIED}, {} AS score FROM node n \
          JOIN node_kind k ON k.id = n.kind_id",
-        search_score_expression(ranking)
+        search_score_expression(ranking, weights)
     );
     if ranking.fts.is_some() {
         sql.push_str(

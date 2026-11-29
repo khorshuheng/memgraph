@@ -123,6 +123,7 @@ pub struct VectorQuery {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchFilter {
     pub text: Option<String>,
+    pub semantic_text: Option<String>,
     pub mode: SearchMode,
     pub kind: Option<String>,
     pub scope: SearchScope,
@@ -135,6 +136,7 @@ impl Default for SearchFilter {
     fn default() -> Self {
         Self {
             text: None,
+            semantic_text: None,
             mode: SearchMode::All,
             kind: None,
             scope: SearchScope::All,
@@ -413,6 +415,7 @@ pub struct QueryRequest {
     pub name_contains: Option<String>,
     pub scope: SearchScope,
     pub text: Option<String>,
+    pub semantic_text: Option<String>,
     pub text_mode: SearchMode,
     pub fts_expression: Option<String>,
     pub vector: Option<VectorQuery>,

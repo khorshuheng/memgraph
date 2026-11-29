@@ -55,6 +55,7 @@ pub(crate) async fn openapi_doc() -> utoipa::openapi::OpenApi {
             max_connections: 1,
         },
         paging: PagingConfig::default(),
+        search: crate::config::SearchConfig::default(),
         embedding: crate::config::EmbeddingConfig::default(),
     })
     .await;
