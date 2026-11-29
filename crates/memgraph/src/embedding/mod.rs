@@ -150,6 +150,10 @@ impl EmbeddingClient for HttpEmbeddingClient {
     }
 }
 
+pub fn document_text(node: &Node, max_chars: usize, prefix: &str) -> String {
+    format!("{prefix}{}", embedding_text(node, max_chars))
+}
+
 pub fn embedding_text(node: &Node, max_chars: usize) -> String {
     let mut parts: Vec<&str> = Vec::with_capacity(3);
     for part in [
@@ -271,7 +275,8 @@ impl EmbeddingRuntime {
                 "the embedding endpoint failed recently; retrying shortly".to_string(),
             ));
         }
-        match self.client.embed(&[text.to_string()]).await {
+        let input = format!("{}{text}", self.config.query_prefix);
+        match self.client.embed(&[input]).await {
             Ok(mut vectors) => {
                 self.reset();
                 let mut vector = vectors.remove(0);
@@ -282,6 +287,30 @@ impl EmbeddingRuntime {
                 self.trip();
                 Err(error)
             }
+        }
+    }
+
+    async fn embed_batch(
+        &self,
+        inputs: &[String],
+    ) -> Result<Vec<Option<Vec<f32>>>, EmbeddingError> {
+        match self.client.embed(inputs).await {
+            Ok(vectors) => Ok(vectors.into_iter().map(Some).collect()),
+            Err(EmbeddingError::Status { status, .. }) if status == 400 && inputs.len() > 1 => {
+                let mut vectors = Vec::with_capacity(inputs.len());
+                for input in inputs {
+                    match self.client.embed(std::slice::from_ref(input)).await {
+                        Ok(mut one) => vectors.push(one.pop()),
+                        Err(EmbeddingError::Status { .. }) => {
+                            tracing::warn!("the embedding endpoint refused one input; skipping it");
+                            vectors.push(None);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(vectors)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -325,7 +354,7 @@ impl EmbeddingRuntime {
                 report.skipped += 1;
                 continue;
             };
-            let text = embedding_text(&node, self.config.max_chars);
+            let text = document_text(&node, self.config.max_chars, &self.config.document_prefix);
             let hash = source_hash(&text);
             if !force {
                 let stored = self
@@ -355,7 +384,7 @@ impl EmbeddingRuntime {
 
         for batch in pending.chunks(self.config.batch_size.max(1)) {
             let inputs: Vec<String> = batch.iter().map(|(_, text, _)| text.clone()).collect();
-            let vectors = match self.client.embed(&inputs).await {
+            let vectors = match self.embed_batch(&inputs).await {
                 Ok(vectors) => vectors,
                 Err(error) => {
                     self.trip();
@@ -364,7 +393,10 @@ impl EmbeddingRuntime {
             };
             self.reset();
             for ((hash, _, node), vector) in batch.iter().zip(vectors) {
-                let mut vector = vector;
+                let Some(mut vector) = vector else {
+                    report.failed += 1;
+                    continue;
+                };
                 normalize_vector(&mut vector);
                 if let Some(expected) = dimensions {
                     if expected != vector.len() as i64 {
@@ -478,6 +510,8 @@ mod tests {
             batch_size: 2,
             timeout_secs: 5,
             max_chars: 8000,
+            document_prefix: String::new(),
+            query_prefix: String::new(),
         }
     }
 

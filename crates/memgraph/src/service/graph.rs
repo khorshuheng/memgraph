@@ -1903,11 +1903,11 @@ mod tests {
     use super::*;
 
     async fn service() -> GraphService {
-        let config = crate::config::DatabaseConfig {
+        let database = crate::config::DatabaseConfig {
             path: ":memory:".to_string(),
             max_connections: 1,
         };
-        let pool = create_sqlite_pool(&config)
+        let pool = create_sqlite_pool(&database)
             .await
             .expect("failed to create database connection pool");
         migrate(&pool).await.expect("failed to migrate database");
@@ -8088,13 +8088,29 @@ mod tests {
 
     struct MockEmbedder {
         fail: AtomicBool,
+        refuse_over: Option<usize>,
+        seen: std::sync::Mutex<Vec<String>>,
     }
 
     impl MockEmbedder {
         fn new(fail: bool) -> Self {
             Self {
                 fail: AtomicBool::new(fail),
+                refuse_over: None,
+                seen: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn refusing(len: usize) -> Self {
+            Self {
+                fail: AtomicBool::new(false),
+                refuse_over: Some(len),
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
         }
     }
 
@@ -8115,10 +8131,19 @@ mod tests {
             &self,
             inputs: &[String],
         ) -> Result<Vec<Vec<f32>>, crate::embedding::EmbeddingError> {
+            self.seen.lock().unwrap().extend(inputs.iter().cloned());
             if self.fail.load(Ordering::SeqCst) {
                 return Err(crate::embedding::EmbeddingError::Request(
                     "mock endpoint is down".to_string(),
                 ));
+            }
+            if let Some(limit) = self.refuse_over
+                && inputs.iter().any(|input| input.chars().count() > limit)
+            {
+                return Err(crate::embedding::EmbeddingError::Status {
+                    status: 400,
+                    message: "input is larger than the max context size".to_string(),
+                });
             }
             Ok(inputs.iter().map(|text| bag_vector(text)).collect())
         }
@@ -8133,17 +8158,26 @@ mod tests {
             batch_size: 2,
             timeout_secs: 1,
             max_chars: 8000,
+            document_prefix: String::new(),
+            query_prefix: String::new(),
         }
     }
 
     async fn service_with_embedding(
         fail: bool,
     ) -> (GraphService, Arc<dyn GraphRepository>, Arc<MockEmbedder>) {
-        let config = crate::config::DatabaseConfig {
+        service_with_embedding_config(fail, mock_embedding_config()).await
+    }
+
+    async fn service_with_embedding_config(
+        fail: bool,
+        config: crate::config::EmbeddingConfig,
+    ) -> (GraphService, Arc<dyn GraphRepository>, Arc<MockEmbedder>) {
+        let database = crate::config::DatabaseConfig {
             path: ":memory:".to_string(),
             max_connections: 1,
         };
-        let pool = create_sqlite_pool(&config)
+        let pool = create_sqlite_pool(&database)
             .await
             .expect("failed to create database connection pool");
         migrate(&pool).await.expect("failed to migrate database");
@@ -8151,11 +8185,7 @@ mod tests {
         crate::test_support::seed_vocabulary(&repository).await;
         let mock = Arc::new(MockEmbedder::new(fail));
         let client: Arc<dyn crate::embedding::EmbeddingClient> = mock.clone();
-        let runtime = crate::embedding::EmbeddingRuntime::new(
-            repository.clone(),
-            client,
-            mock_embedding_config(),
-        );
+        let runtime = crate::embedding::EmbeddingRuntime::new(repository.clone(), client, config);
         let service = GraphService::new(repository.clone(), crate::config::PagingConfig::default())
             .with_embedding(Some(runtime));
         (service, repository, mock)
@@ -8457,5 +8487,164 @@ mod tests {
             service.backfill_embeddings(None, false, None).await,
             Err(ServiceError::UnprocessableEntity(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn one_input_the_endpoint_refuses_does_not_abort_the_batch() {
+        let (_, repository, _mock) = service_with_embedding(false).await;
+        let strict: Arc<dyn crate::embedding::EmbeddingClient> =
+            Arc::new(MockEmbedder::refusing(60));
+        let runtime = crate::embedding::EmbeddingRuntime::new(
+            repository.clone(),
+            strict,
+            mock_embedding_config(),
+        );
+        let service = GraphService::new(repository.clone(), crate::config::PagingConfig::default())
+            .with_embedding(Some(runtime));
+
+        let kind_id = seed_person(&service).await;
+        let short = repository
+            .upsert_node_with_tags(&described_node(kind_id, "alpha", ""), &[], None)
+            .await
+            .unwrap();
+        let long = repository
+            .upsert_node_with_tags(
+                &described_node(kind_id, "beta", &"x".repeat(400)),
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let report = service
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(report.embedded, 1);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.remaining, 1, "the refused node is still missing");
+        assert!(
+            repository
+                .node_embedding(short.id, "mock-model")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            repository
+                .node_embedding(long.id, "mock-model")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    struct MarkerEmbedder;
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for MarkerEmbedder {
+        async fn embed(
+            &self,
+            inputs: &[String],
+        ) -> Result<Vec<Vec<f32>>, crate::embedding::EmbeddingError> {
+            Ok(inputs
+                .iter()
+                .map(|text| {
+                    if text.contains("zulu") {
+                        vec![0.0, 1.0, 0.0]
+                    } else {
+                        vec![1.0, 0.0, 0.0]
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_fusion_gives_each_modality_one_vote() {
+        let (_, repository, _mock) = service_with_embedding(false).await;
+        let client: Arc<dyn crate::embedding::EmbeddingClient> = Arc::new(MarkerEmbedder);
+        let runtime = crate::embedding::EmbeddingRuntime::new(
+            repository.clone(),
+            client,
+            mock_embedding_config(),
+        );
+        let embedder = runtime.clone();
+        let service = GraphService::new(repository.clone(), crate::config::PagingConfig::default())
+            .with_embedding(Some(runtime));
+
+        let kind_id = seed_person(&service).await;
+        let text_match = repository
+            .upsert_node_with_tags(&described_node(kind_id, "alpha zulu", ""), &[], None)
+            .await
+            .unwrap();
+        let vector_match = repository
+            .upsert_node_with_tags(&described_node(kind_id, "beta gamma", ""), &[], None)
+            .await
+            .unwrap();
+        embedder.embed_ids(&[vector_match.id], false).await.unwrap();
+
+        let page = service
+            .search(&search_args(Some("alpha"), &[]), false, None, None)
+            .await
+            .unwrap();
+        let score_of = |id: i64| {
+            page.hits
+                .iter()
+                .find(|hit| hit.node.id == id)
+                .map(|hit| hit.score)
+                .expect("hit")
+        };
+        let text_score = score_of(text_match.id);
+        let vector_score = score_of(vector_match.id);
+        assert!(
+            (text_score - vector_score).abs() < 1e-6,
+            "one text vote ({text_score}) must weigh the same as one vector vote ({vector_score})"
+        );
+        assert!(page.hits.iter().all(|hit| hit.score <= text_score + 1e-6));
+    }
+
+    #[tokio::test]
+    async fn document_and_query_prefixes_reach_the_endpoint() {
+        let config = crate::config::EmbeddingConfig {
+            document_prefix: "search_document: ".to_string(),
+            query_prefix: "search_query: ".to_string(),
+            ..mock_embedding_config()
+        };
+        let (service, repository, mock) = service_with_embedding_config(false, config).await;
+        let kind_id = seed_person(&service).await;
+        let created = service
+            .create_node(&described_node(kind_id, "alpha", ""), &[])
+            .await
+            .unwrap()
+            .0;
+        wait_for_embedding(&repository, created.id).await;
+
+        let seen = mock.seen();
+        assert!(
+            seen.iter()
+                .any(|input| input.starts_with("search_document: ")),
+            "document prefix missing from {seen:?}"
+        );
+
+        service
+            .search(
+                &SearchFilter {
+                    text: Some("alpha".to_string()),
+                    mode: SearchMode::Vector,
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            mock.seen()
+                .iter()
+                .any(|input| input.starts_with("search_query: ")),
+            "query prefix missing"
+        );
     }
 }

@@ -3694,14 +3694,14 @@ fn push_query_ctes(
     builder.push(" ");
 }
 
+const RRF_MISSING_RANK: i64 = 1_000_000;
+
 fn search_score_expression(ranking: &Ranking) -> String {
     let mut terms: Vec<String> = Vec::new();
     if ranking.fts.is_some() {
         terms.push(format!(
-            "coalesce(1.0 / ({RRF_K} + exact_matches.ranking), 0.0)"
-        ));
-        terms.push(format!(
-            "coalesce(1.0 / ({RRF_K} + stemmed_matches.ranking), 0.0)"
+            "1.0 / ({RRF_K} + min(coalesce(exact_matches.ranking, {RRF_MISSING_RANK}), \
+             coalesce(stemmed_matches.ranking, {RRF_MISSING_RANK})))"
         ));
     }
     if ranking.vector.is_some() {

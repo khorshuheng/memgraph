@@ -27,6 +27,8 @@ api_key = ""
 batch_size = 16
 timeout_secs = 20
 max_chars = 8000
+document_prefix = ""
+query_prefix = ""
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -78,6 +80,10 @@ pub struct EmbeddingConfig {
     pub timeout_secs: u64,
     #[serde(default = "default_embedding_max_chars")]
     pub max_chars: usize,
+    #[serde(default)]
+    pub document_prefix: String,
+    #[serde(default)]
+    pub query_prefix: String,
 }
 
 fn default_embedding_batch_size() -> usize {
@@ -102,6 +108,8 @@ impl Default for EmbeddingConfig {
             batch_size: default_embedding_batch_size(),
             timeout_secs: default_embedding_timeout(),
             max_chars: default_embedding_max_chars(),
+            document_prefix: String::new(),
+            query_prefix: String::new(),
         }
     }
 }
