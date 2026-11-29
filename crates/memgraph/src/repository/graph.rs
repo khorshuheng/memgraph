@@ -11,7 +11,7 @@ use crate::model::{
     IsolatedNode, KindUsage, Neighbor, NeighborDirection, Node, NodeFilter, NodeKind,
     NodeKindProperty, NodePatch, NodeRef, PackDraft, PackEdgeType, PackItem, PackNodeKind,
     PackProperty, PackReport, PackStatus, PendingEdge, PendingNode, PropertyType, QueryDirection,
-    QueryRequest, ReachFilter, RelationDirection, SearchHit, SearchPage, SearchScope,
+    QueryRequest, ReachFilter, RelationDirection, SearchFilter, SearchHit, SearchPage, SearchScope,
     SortDirection, TagUsage, encode_kind_list, split_kind_list, validate_declared_properties,
 };
 
@@ -28,6 +28,11 @@ const NODE_COLUMNS_QUALIFIED: &str =
 const IDEMPOTENCY_RESPONSE_VERSION: i64 = 2;
 const MAX_EXPORT_NODES: i64 = 50_000;
 const MAX_EXPORT_EDGES: i64 = 200_000;
+const RRF_K: f64 = 60.0;
+const RRF_NAME_WEIGHT: f64 = 10.0;
+const RRF_DESCRIPTION_WEIGHT: f64 = 4.0;
+const RRF_CONTENT_WEIGHT: f64 = 1.0;
+const SNIPPET_TOKENS: i64 = 12;
 const OUTGOING_NEIGHBORS: &str = "SELECT e.source, e.destination, e.edge_type_id, e.created_at, \
     e.properties AS edge_properties, e.version AS edge_version, \
     n.id, n.kind_id, n.name, n.description, n.content, n.version, n.created_at, n.updated_at \
@@ -35,6 +40,8 @@ const OUTGOING_NEIGHBORS: &str = "SELECT e.source, e.destination, e.edge_type_id
     WHERE e.source = ? \
       AND (? IS NULL OR e.edge_type_id = (SELECT id FROM edge_type WHERE name = ?)) \
     ORDER BY e.edge_type_id, e.destination";
+const OUTGOING_NEIGHBOR_COUNT: &str = "SELECT count(*) FROM edge e WHERE e.source = ? \
+      AND (? IS NULL OR e.edge_type_id = (SELECT id FROM edge_type WHERE name = ?))";
 const INCOMING_NEIGHBORS: &str = "SELECT e.source, e.destination, e.edge_type_id, e.created_at, \
     e.properties AS edge_properties, e.version AS edge_version, \
     n.id, n.kind_id, n.name, n.description, n.content, n.version, n.created_at, n.updated_at \
@@ -42,6 +49,8 @@ const INCOMING_NEIGHBORS: &str = "SELECT e.source, e.destination, e.edge_type_id
     WHERE e.destination = ? \
       AND (? IS NULL OR e.edge_type_id = (SELECT id FROM edge_type WHERE name = ?)) \
     ORDER BY e.edge_type_id, e.source";
+const INCOMING_NEIGHBOR_COUNT: &str = "SELECT count(*) FROM edge e WHERE e.destination = ? \
+      AND (? IS NULL OR e.edge_type_id = (SELECT id FROM edge_type WHERE name = ?))";
 
 fn scope_clause(scope: SearchScope) -> &'static str {
     match scope {
@@ -242,13 +251,15 @@ pub trait GraphRepository: Send + Sync {
         node_id: i64,
         direction: NeighborDirection,
         edge_type: Option<&str>,
-    ) -> Result<Vec<Neighbor>, RepositoryError>;
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Neighbor>, i64), RepositoryError>;
 
     async fn search_nodes(
         &self,
-        query: Option<&str>,
-        tags: &[String],
-        properties: &serde_json::Map<String, serde_json::Value>,
+        filter: &SearchFilter,
+        fts_expression: Option<&str>,
+        snippet: bool,
         limit: i64,
         offset: i64,
     ) -> Result<SearchPage, RepositoryError>;
@@ -829,16 +840,23 @@ impl GraphRepository for SqliteGraphRepository {
         node_id: i64,
         direction: NeighborDirection,
         edge_type: Option<&str>,
-    ) -> Result<Vec<Neighbor>, RepositoryError> {
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Neighbor>, i64), RepositoryError> {
         let mut neighbors = Vec::new();
-        for (query, row_direction, wanted) in [
+        let mut total = 0i64;
+        let mut remaining_skip = offset;
+        let mut remaining_take = limit;
+        for (query, count_query, row_direction, wanted) in [
             (
                 OUTGOING_NEIGHBORS,
+                OUTGOING_NEIGHBOR_COUNT,
                 RelationDirection::Outgoing,
                 NeighborDirection::Outgoing,
             ),
             (
                 INCOMING_NEIGHBORS,
+                INCOMING_NEIGHBOR_COUNT,
                 RelationDirection::Ingoing,
                 NeighborDirection::Incoming,
             ),
@@ -846,10 +864,28 @@ impl GraphRepository for SqliteGraphRepository {
             if direction != NeighborDirection::Both && direction != wanted {
                 continue;
             }
-            let rows = sqlx::query(query)
+            let branch_total: i64 = sqlx::query_scalar(count_query)
                 .bind(node_id)
                 .bind(edge_type)
                 .bind(edge_type)
+                .fetch_one(&self.pool)
+                .await?;
+            total += branch_total;
+            if remaining_take <= 0 {
+                continue;
+            }
+            let skip_here = remaining_skip.min(branch_total);
+            remaining_skip -= skip_here;
+            let take_here = remaining_take.min(branch_total - skip_here);
+            if take_here <= 0 {
+                continue;
+            }
+            let rows = sqlx::query(&format!("{query} LIMIT ? OFFSET ?"))
+                .bind(node_id)
+                .bind(edge_type)
+                .bind(edge_type)
+                .bind(take_here)
+                .bind(skip_here)
                 .fetch_all(&self.pool)
                 .await?;
             for row in &rows {
@@ -861,8 +897,9 @@ impl GraphRepository for SqliteGraphRepository {
                     edge_version: row.try_get("edge_version")?,
                 });
             }
+            remaining_take -= take_here;
         }
-        Ok(neighbors)
+        Ok((neighbors, total))
     }
 
     async fn set_node_tags(&self, node_id: i64, tags: &[String]) -> Result<(), RepositoryError> {
@@ -1209,67 +1246,54 @@ impl GraphRepository for SqliteGraphRepository {
 
     async fn search_nodes(
         &self,
-        query: Option<&str>,
-        tags: &[String],
-        properties: &serde_json::Map<String, serde_json::Value>,
+        filter: &SearchFilter,
+        fts_expression: Option<&str>,
+        snippet: bool,
         limit: i64,
         offset: i64,
     ) -> Result<SearchPage, RepositoryError> {
-        let total = if let Some(fts_query) = query {
-            let mut builder = QueryBuilder::new(
-                "SELECT count(*) FROM node_fts JOIN node n ON n.id = node_fts.rowid \
-                 WHERE node_fts MATCH ",
-            );
-            builder.push_bind(fts_query);
-            push_tag_filter(&mut builder, tags);
-            push_property_filters(&mut builder, properties);
+        let mut transaction = self.pool.begin().await?;
+        let total = {
+            let mut builder = QueryBuilder::new("");
+            if let Some(expression) = fts_expression {
+                push_fts_ctes(&mut builder, expression, false);
+            }
+            builder.push(search_count_sql(fts_expression.is_some()));
+            push_search_conditions(&mut builder, filter);
             builder
                 .build_query_scalar::<i64>()
-                .fetch_one(&self.pool)
-                .await?
-        } else {
-            let mut builder = QueryBuilder::new("SELECT count(*) FROM node n WHERE 1 = 1");
-            push_tag_filter(&mut builder, tags);
-            push_property_filters(&mut builder, properties);
-            builder
-                .build_query_scalar::<i64>()
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *transaction)
                 .await?
         };
 
-        let rows = if let Some(fts_query) = query {
-            let mut builder = QueryBuilder::new(
-                "SELECT n.id, n.kind_id, n.name, n.description, n.content, n.version, \
-                 n.created_at, n.updated_at, bm25(node_fts) AS score FROM node_fts \
-                 JOIN node n ON n.id = node_fts.rowid WHERE node_fts MATCH ",
-            );
-            builder.push_bind(fts_query);
-            push_tag_filter(&mut builder, tags);
-            push_property_filters(&mut builder, properties);
-            builder.push(" ORDER BY score, n.id LIMIT ");
+        let rows = {
+            let mut builder = QueryBuilder::new("");
+            if let Some(expression) = fts_expression {
+                push_fts_ctes(&mut builder, expression, true);
+            }
+            builder.push(search_page_sql(fts_expression.is_some()));
+            push_search_conditions(&mut builder, filter);
+            builder.push(if fts_expression.is_some() {
+                " ORDER BY score DESC, n.id LIMIT "
+            } else {
+                " ORDER BY n.updated_at DESC, n.id DESC LIMIT "
+            });
             builder.push_bind(limit);
             builder.push(" OFFSET ");
             builder.push_bind(offset);
             builder
                 .build_query_as::<SearchRow>()
-                .fetch_all(&self.pool)
-                .await?
-        } else {
-            let mut builder = QueryBuilder::new(
-                "SELECT n.id, n.kind_id, n.name, n.description, n.content, n.version, \
-                 n.created_at, n.updated_at, 0.0 AS score FROM node n WHERE 1 = 1",
-            );
-            push_tag_filter(&mut builder, tags);
-            push_property_filters(&mut builder, properties);
-            builder.push(" ORDER BY n.updated_at DESC, n.id DESC LIMIT ");
-            builder.push_bind(limit);
-            builder.push(" OFFSET ");
-            builder.push_bind(offset);
-            builder
-                .build_query_as::<SearchRow>()
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *transaction)
                 .await?
         };
+
+        let snippets = match (snippet, fts_expression) {
+            (true, Some(expression)) => {
+                search_snippets(&mut transaction, expression, &rows).await?
+            }
+            _ => HashMap::new(),
+        };
+        transaction.commit().await?;
 
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         let mut tags_by_node = self.node_tags_for_ids(&ids).await?;
@@ -1277,7 +1301,8 @@ impl GraphRepository for SqliteGraphRepository {
             .into_iter()
             .map(|row| {
                 let tags = tags_by_node.remove(&row.id).unwrap_or_default();
-                row.into_hit(tags)
+                let snippet = snippets.get(&row.id).cloned();
+                row.into_hit(tags, snippet)
             })
             .collect();
         Ok(SearchPage {
@@ -1411,7 +1436,7 @@ struct SearchRow {
 }
 
 impl SearchRow {
-    fn into_hit(self, tags: Vec<String>) -> SearchHit {
+    fn into_hit(self, tags: Vec<String>, snippet: Option<String>) -> SearchHit {
         SearchHit {
             node: Node {
                 id: self.id,
@@ -1423,8 +1448,9 @@ impl SearchRow {
                 created_at: self.created_at,
                 updated_at: self.updated_at,
             },
-            score: self.score.abs(),
+            score: self.score,
             tags,
+            snippet,
         }
     }
 }
@@ -2624,6 +2650,12 @@ fn push_node_query_conditions(builder: &mut QueryBuilder<Sqlite>, query: &QueryR
     if query.reach.within.is_some() {
         builder.push(" AND n.id IN (SELECT id FROM reach)");
     }
+    if query.fts_expression.is_some() {
+        builder.push(
+            " AND n.id IN (SELECT id FROM exact_matches UNION SELECT id FROM stemmed_matches)",
+        );
+    }
+    builder.push(scope_clause(query.scope));
     if let Some(kind) = &query.kind {
         builder.push(" AND k.name = ");
         builder.push_bind(kind.clone());
@@ -2759,6 +2791,7 @@ fn push_node_query_order(builder: &mut QueryBuilder<Sqlite>, order: &[crate::mod
             "name" => "n.name",
             "updated_at" => "n.updated_at",
             "kind" => "k.name",
+            "score" => "score",
             _ => "n.id",
         });
         builder.push(match entry.direction {
@@ -2928,9 +2961,7 @@ async fn query_nodes_items(
     offset: i64,
 ) -> Result<(NodeQuerySnapshot, i64), RepositoryError> {
     let mut count = QueryBuilder::new("");
-    if query.reach.within.is_some() {
-        push_reach_cte(&mut count, &query.reach);
-    }
+    push_query_ctes(&mut count, query, false);
     count.push("SELECT count(*) FROM node n JOIN node_kind k ON k.id = n.kind_id WHERE 1 = 1");
     push_node_query_conditions(&mut count, query);
     let total = count
@@ -2939,13 +2970,22 @@ async fn query_nodes_items(
         .await?;
 
     let mut page = QueryBuilder::new("");
-    if query.reach.within.is_some() {
-        push_reach_cte(&mut page, &query.reach);
-    }
+    push_query_ctes(&mut page, query, true);
     page.push(
         "SELECT n.id, n.kind_id, k.name AS kind, n.name, n.description, n.content, \
-         n.created_at, n.updated_at FROM node n JOIN node_kind k ON k.id = n.kind_id WHERE 1 = 1",
+         n.created_at, n.updated_at",
     );
+    if query.fts_expression.is_some() {
+        page.push(format!(", {} AS score", search_score_expression()));
+    }
+    page.push(" FROM node n JOIN node_kind k ON k.id = n.kind_id");
+    if query.fts_expression.is_some() {
+        page.push(
+            " LEFT JOIN exact_matches ON exact_matches.id = n.id \
+             LEFT JOIN stemmed_matches ON stemmed_matches.id = n.id",
+        );
+    }
+    page.push(" WHERE 1 = 1");
     push_node_query_conditions(&mut page, query);
     push_node_query_order(&mut page, &query.order);
     page.push(" LIMIT ");
@@ -3282,8 +3322,152 @@ pub(crate) const MAX_EXPANDED_EDGES_PER_ROW: usize = 50;
 pub(crate) const MAX_EXPANDED_EDGES_PER_PAGE: usize = 1000;
 
 fn push_reach_cte(builder: &mut QueryBuilder<Sqlite>, reach: &ReachFilter) {
+    builder.push("WITH RECURSIVE ");
+    push_reach_cte_body(builder, reach);
+    builder.push(" ");
+}
+
+fn push_fts_cte_body(builder: &mut QueryBuilder<Sqlite>, expression: &str, ranked: bool) {
+    for (index, (name, table)) in [
+        ("exact_matches", "node_fts"),
+        ("stemmed_matches", "node_fts_stemmed"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if index > 0 {
+            builder.push(", ");
+        }
+        if ranked {
+            builder.push(format!(
+                "{name}(id, ranking) AS (SELECT rowid, rank() OVER (ORDER BY bm25({table}, "
+            ));
+            builder.push_bind(RRF_NAME_WEIGHT);
+            builder.push(", ");
+            builder.push_bind(RRF_DESCRIPTION_WEIGHT);
+            builder.push(", ");
+            builder.push_bind(RRF_CONTENT_WEIGHT);
+            builder.push(format!(")) FROM {table} WHERE {table} MATCH "));
+        } else {
+            builder.push(format!(
+                "{name}(id) AS (SELECT rowid FROM {table} WHERE {table} MATCH "
+            ));
+        }
+        builder.push_bind(expression.to_string());
+        builder.push(")");
+    }
+}
+
+fn push_fts_ctes(builder: &mut QueryBuilder<Sqlite>, expression: &str, ranked: bool) {
+    builder.push("WITH ");
+    push_fts_cte_body(builder, expression, ranked);
+    builder.push(" ");
+}
+
+fn push_query_ctes(builder: &mut QueryBuilder<Sqlite>, query: &QueryRequest, ranked: bool) {
+    let reach = query.reach.within.is_some();
+    let fts = query.fts_expression.as_deref();
+    if !reach && fts.is_none() {
+        return;
+    }
+    builder.push("WITH RECURSIVE ");
+    if reach {
+        push_reach_cte_body(builder, &query.reach);
+    }
+    if reach && fts.is_some() {
+        builder.push(", ");
+    }
+    if let Some(expression) = fts {
+        push_fts_cte_body(builder, expression, ranked);
+    }
+    builder.push(" ");
+}
+
+fn search_score_expression() -> String {
+    format!(
+        "coalesce(1.0 / ({RRF_K} + exact_matches.ranking), 0.0) + \
+         coalesce(1.0 / ({RRF_K} + stemmed_matches.ranking), 0.0)"
+    )
+}
+
+fn search_count_sql(has_fts: bool) -> String {
+    if has_fts {
+        "SELECT count(*) FROM node n JOIN node_kind k ON k.id = n.kind_id WHERE 1 = 1 \
+         AND n.id IN (SELECT id FROM exact_matches UNION SELECT id FROM stemmed_matches)"
+            .to_string()
+    } else {
+        "SELECT count(*) FROM node n JOIN node_kind k ON k.id = n.kind_id WHERE 1 = 1".to_string()
+    }
+}
+
+fn search_page_sql(has_fts: bool) -> String {
+    if has_fts {
+        format!(
+            "SELECT {NODE_COLUMNS_QUALIFIED}, {} AS score FROM node n \
+             JOIN node_kind k ON k.id = n.kind_id \
+             LEFT JOIN exact_matches ON exact_matches.id = n.id \
+             LEFT JOIN stemmed_matches ON stemmed_matches.id = n.id WHERE 1 = 1 \
+             AND (exact_matches.id IS NOT NULL OR stemmed_matches.id IS NOT NULL)",
+            search_score_expression()
+        )
+    } else {
+        format!(
+            "SELECT {NODE_COLUMNS_QUALIFIED}, 0.0 AS score FROM node n \
+             JOIN node_kind k ON k.id = n.kind_id WHERE 1 = 1"
+        )
+    }
+}
+
+fn push_search_conditions(builder: &mut QueryBuilder<Sqlite>, filter: &SearchFilter) {
+    if let Some(kind) = &filter.kind {
+        builder.push(" AND k.name = ");
+        builder.push_bind(kind.clone());
+    }
+    builder.push(scope_clause(filter.scope));
+    push_tag_filter(builder, &filter.tags);
+    push_property_filters(builder, &filter.properties);
+}
+
+async fn search_snippets(
+    connection: &mut SqliteConnection,
+    expression: &str,
+    rows: &[SearchRow],
+) -> Result<HashMap<i64, String>, RepositoryError> {
+    let mut snippets: HashMap<i64, String> = HashMap::new();
+    if rows.is_empty() {
+        return Ok(snippets);
+    }
+    for table in ["node_fts", "node_fts_stemmed"] {
+        let mut builder = QueryBuilder::new(format!(
+            "SELECT rowid AS id, snippet({table}, -1, '[', ']', '...', {SNIPPET_TOKENS}) AS snippet \
+             FROM {table} WHERE {table} MATCH "
+        ));
+        builder.push_bind(expression.to_string());
+        builder.push(" AND rowid IN (");
+        {
+            let mut separated = builder.separated(", ");
+            for row in rows {
+                separated.push_bind(row.id);
+            }
+            separated.push_unseparated(")");
+        }
+        let found = builder
+            .build_query_as::<(i64, String)>()
+            .fetch_all(&mut *connection)
+            .await?;
+        for (id, text) in found {
+            if text.is_empty() {
+                continue;
+            }
+            snippets.entry(id).or_insert(text);
+        }
+    }
+    Ok(snippets)
+}
+
+fn push_reach_cte_body(builder: &mut QueryBuilder<Sqlite>, reach: &ReachFilter) {
     builder.push(
-        "WITH RECURSIVE reach(id) AS ( \
+        "reach(id) AS ( \
          SELECT e.source FROM edge e WHERE e.destination = ",
     );
     builder.push_bind(reach.within);

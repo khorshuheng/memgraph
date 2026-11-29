@@ -10,8 +10,8 @@ use crate::model::{
     NeighborDirection as NeighborDirectionModel, Node as NodeModel, NodeFilter,
     NodeKind as NodeKindModel, NodeKindProperty, NodePatch, NodeSelector, PackDraft, PackEdgeType,
     PackNodeKind, PackReport, QueryDirection, QueryOrder, QueryPage, QueryRequest, QuerySelect,
-    ReachFilter, RelationDirection as RelationDirectionModel, SearchScope as SearchScopeModel,
-    SortDirection,
+    ReachFilter, RelationDirection as RelationDirectionModel, SearchFilter,
+    SearchMode as SearchModeModel, SearchScope as SearchScopeModel, SortDirection,
 };
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -495,13 +495,22 @@ impl From<NeighborDirection> for NeighborDirectionModel {
     }
 }
 
-#[derive(Debug, Deserialize, IntoParams)]
+#[derive(Debug, Default, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct NeighborParameters {
     #[serde(default)]
     pub direction: NeighborDirection,
     pub edge_type: Option<String>,
+    pub fields: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+impl NeighborParameters {
+    pub fn field_list(&self) -> Result<Vec<String>, String> {
+        split_field_list(self.fields.as_deref())
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -542,15 +551,20 @@ impl From<EdgeSetReport> for EdgeSetResponse {
 pub struct NeighborResponse {
     pub direction: String,
     pub edge: EdgeResponse,
-    pub node: NodeResponse,
+    #[schema(value_type = Object)]
+    pub node: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct NeighborListResponse {
+    pub items: Vec<NeighborResponse>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
 }
 
 impl NeighborResponse {
-    pub fn with_tags_and_properties(
-        neighbor: NeighborModel,
-        tags: Vec<String>,
-        properties: serde_json::Value,
-    ) -> Self {
+    pub fn with_node(neighbor: NeighborModel, node: serde_json::Value) -> Self {
         let edge_properties = serde_json::from_str(&neighbor.edge_properties)
             .unwrap_or_else(|_| serde_json::json!({}));
         NeighborResponse {
@@ -563,8 +577,22 @@ impl NeighborResponse {
                 version: neighbor.edge_version,
                 ..neighbor.edge.into()
             },
-            node: NodeResponse::with_tags_and_properties(neighbor.node, tags, properties),
+            node,
         }
+    }
+
+    pub fn with_tags_and_properties(
+        neighbor: NeighborModel,
+        tags: Vec<String>,
+        properties: serde_json::Value,
+    ) -> Self {
+        let node = serde_json::to_value(NodeResponse::with_tags_and_properties(
+            neighbor.node.clone(),
+            tags,
+            properties,
+        ))
+        .unwrap_or_else(|_| serde_json::json!({}));
+        NeighborResponse::with_node(neighbor, node)
     }
 }
 
@@ -674,20 +702,7 @@ impl ListNodesParameters {
     }
 
     pub fn field_list(&self) -> Result<Vec<String>, String> {
-        let Some(raw) = self.fields.as_deref() else {
-            return Ok(Vec::new());
-        };
-        let mut fields = Vec::new();
-        for field in raw.split(',') {
-            let field = field.trim();
-            if field.is_empty() {
-                return Err("fields must not contain blank entries".to_string());
-            }
-            if !fields.iter().any(|existing| existing == field) {
-                fields.push(field.to_string());
-            }
-        }
-        Ok(fields)
+        split_field_list(self.fields.as_deref())
     }
 
     pub fn id_list(&self) -> Result<Option<Vec<i64>>, String> {
@@ -1110,18 +1125,83 @@ impl From<ImportReport> for ImportReportResponse {
     }
 }
 
-#[derive(Debug, Deserialize, IntoParams)]
+impl<'a> From<&'a QueryRequest> for SearchFilter {
+    fn from(request: &'a QueryRequest) -> Self {
+        Self {
+            text: request.text.clone(),
+            mode: request.text_mode,
+            kind: request.kind.clone(),
+            scope: request.scope,
+            tags: request.tags.clone(),
+            properties: request.properties.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchModeParameters {
+    #[default]
+    All,
+    Any,
+    Phrase,
+}
+
+impl From<SearchModeParameters> for SearchModeModel {
+    fn from(mode: SearchModeParameters) -> Self {
+        match mode {
+            SearchModeParameters::All => SearchModeModel::All,
+            SearchModeParameters::Any => SearchModeModel::Any,
+            SearchModeParameters::Phrase => SearchModeModel::Phrase,
+        }
+    }
+}
+
+fn split_field_list(raw: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut fields = Vec::new();
+    for field in raw.split(',') {
+        let field = field.trim();
+        if field.is_empty() {
+            return Err("fields must not contain blank entries".to_string());
+        }
+        if !fields.iter().any(|existing| existing == field) {
+            fields.push(field.to_string());
+        }
+    }
+    Ok(fields)
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct SearchParameters {
     pub q: Option<String>,
+    pub kind: Option<String>,
+    pub scope: Option<SearchScope>,
+    pub mode: Option<SearchModeParameters>,
     pub tags: Option<String>,
     pub properties: Option<String>,
+    pub snippet: Option<bool>,
+    pub fields: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
 
 impl SearchParameters {
+    pub fn filter(&self) -> Result<SearchFilter, String> {
+        Ok(SearchFilter {
+            text: self.q.clone(),
+            mode: self.mode.unwrap_or_default().into(),
+            kind: self.kind.clone(),
+            scope: self.scope.map(Into::into).unwrap_or(SearchScopeModel::All),
+            tags: self.tag_list(),
+            properties: self.property_filter()?,
+        })
+    }
+
     pub fn tag_list(&self) -> Vec<String> {
         self.tags
             .as_deref()
@@ -1131,6 +1211,10 @@ impl SearchParameters {
 
     pub fn property_filter(&self) -> Result<serde_json::Map<String, serde_json::Value>, String> {
         parse_property_filter(self.properties.as_deref())
+    }
+
+    pub fn field_list(&self) -> Result<Vec<String>, String> {
+        split_field_list(self.fields.as_deref())
     }
 }
 
@@ -1161,8 +1245,11 @@ fn parse_property_filter(
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SearchHitResponse {
-    pub node: NodeResponse,
+    #[schema(value_type = Object)]
+    pub node: serde_json::Value,
     pub score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1345,6 +1432,9 @@ pub struct QueryWhereParameters {
     pub kind: Option<String>,
     pub name: Option<String>,
     pub name_contains: Option<String>,
+    pub q: Option<String>,
+    pub mode: Option<SearchModeParameters>,
+    pub scope: Option<SearchScope>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -1361,13 +1451,16 @@ pub struct QueryWhereParameters {
     pub since: Option<String>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 #[schema(
-    description = "A read-only query. select=nodes supports kind, name, name_contains, tags, \
-                   properties, has_edge, not_has_edge and within/via/descend/direction; \
-                   select=edges supports edge_type, source, destination and since. since accepts \
-                   YYYY-MM-DD or an RFC 3339 timestamp. Unknown keys are rejected. \
+    description = "A read-only query. select=nodes supports kind, name, name_contains, q, mode, \
+                   scope, tags, properties, has_edge, not_has_edge and within/via/descend/\
+                   direction; select=edges supports edge_type, source, destination and since. \
+                   q is full text: terms of four or more characters also match as prefixes, \
+                   multi-term q is ANDed unless mode=any, and a quoted run is a phrase. A node \
+                   query with q and no order sorts by relevance. since accepts YYYY-MM-DD or an \
+                   RFC 3339 timestamp. Unknown keys are rejected. \
                    within seeds at the node itself plus its immediate neighbours (only the ones \
                    reachable by via when set), then walks descend in direction (incoming = \
                    towards the edge source, outgoing = towards the destination, both = either) \
@@ -1396,6 +1489,13 @@ impl From<QueryParameters> for QueryRequest {
             kind: filter.kind,
             name: filter.name,
             name_contains: filter.name_contains,
+            scope: filter
+                .scope
+                .map(Into::into)
+                .unwrap_or(SearchScopeModel::All),
+            text: filter.q,
+            text_mode: filter.mode.unwrap_or_default().into(),
+            fts_expression: None,
             tags: filter.tags,
             properties: filter.properties.unwrap_or_default(),
             has_edge: filter.has_edge.map(Into::into),
@@ -1486,28 +1586,7 @@ impl FillNames for EdgeResponse {
     }
 }
 
-impl FillNames for NeighborResponse {
-    fn fill_names(&mut self, kinds: &HashMap<i64, String>, edge_types: &HashMap<i64, String>) {
-        self.edge.fill_names(kinds, edge_types);
-        self.node.fill_names(kinds, edge_types);
-    }
-}
-
 impl FillNames for EdgeListResponse {
-    fn fill_names(&mut self, kinds: &HashMap<i64, String>, edge_types: &HashMap<i64, String>) {
-        for item in &mut self.items {
-            item.fill_names(kinds, edge_types);
-        }
-    }
-}
-
-impl FillNames for SearchHitResponse {
-    fn fill_names(&mut self, kinds: &HashMap<i64, String>, edge_types: &HashMap<i64, String>) {
-        self.node.fill_names(kinds, edge_types);
-    }
-}
-
-impl FillNames for SearchResponse {
     fn fill_names(&mut self, kinds: &HashMap<i64, String>, edge_types: &HashMap<i64, String>) {
         for item in &mut self.items {
             item.fill_names(kinds, edge_types);

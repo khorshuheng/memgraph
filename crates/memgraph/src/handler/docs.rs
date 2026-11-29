@@ -132,8 +132,8 @@ pub const ENDPOINTS: &[EndpointDoc] = &[
     EndpointDoc {
         method: "GET",
         path: "/api/nodes/{node_id}/neighbors",
-        description: "Read incoming, outgoing or both neighbors with edge type names.",
-        example: "curl '$BASE/api/nodes/119/neighbors?direction=incoming&edge_type=part_of'",
+        description: "Paged incoming, outgoing or both neighbors with edge type names; project with fields.",
+        example: "curl '$BASE/api/nodes/119/neighbors?direction=incoming&edge_type=part_of&fields=id,kind,name&limit=50'",
     },
     EndpointDoc {
         method: "GET",
@@ -162,14 +162,14 @@ pub const ENDPOINTS: &[EndpointDoc] = &[
     EndpointDoc {
         method: "GET",
         path: "/api/search",
-        description: "Full-text search over names, descriptions and content, with optional tags and properties.",
-        example: "curl '$BASE/api/search?q=pending%20tasks&limit=10'",
+        description: "Full-text search over names, descriptions and content. q is tokenised and ANDed by default (mode=any widens, mode=phrase matches the whole q as a phrase, a quoted run inside q is a phrase); terms of four or more characters also match as prefixes, and a porter-stemmed index is fused with the exact one. kind, scope, tags and properties filter; fields projects each node; snippet adds a marked excerpt; score is reciprocal-rank fusion (higher is better).",
+        example: "curl '$BASE/api/search?q=retry%20safety&kind=task&scope=active&fields=id,kind,name&snippet=true&limit=10'",
     },
     EndpointDoc {
         method: "POST",
         path: "/api/query",
-        description: "Read-only JSON query over nodes or edges: structural predicates (nested has_edge), within/via/descend with direction, ordering, paging, field projection, and inline edge expansion whose and clause is reported per edge as matches (absent when no and is given; it never filters).",
-        example: "curl -X POST $BASE/api/query -H 'content-type: application/json' -d '{\"select\":\"nodes\",\"where\":{\"kind\":\"task\",\"not_has_edge\":{\"edge_type\":\"implements\",\"direction\":\"in\"}},\"order\":[{\"field\":\"updated_at\",\"direction\":\"desc\"}],\"fields\":[\"id\",\"kind\",\"name\"],\"limit\":10}'",
+        description: "Read-only JSON query over nodes or edges: structural predicates (nested has_edge), within/via/descend with direction, full-text q with mode, scope, since, ordering, paging, field projection, and inline edge expansion whose and clause is reported per edge as matches (absent when no and is given; it never filters). A node query with q and no order sorts by relevance.",
+        example: "curl -X POST $BASE/api/query -H 'content-type: application/json' -d '{\"select\":\"nodes\",\"where\":{\"kind\":\"task\",\"q\":\"retry safety\",\"scope\":\"active\",\"not_has_edge\":{\"edge_type\":\"implements\",\"direction\":\"in\"}},\"fields\":[\"id\",\"kind\",\"name\"],\"limit\":10}'",
     },
     EndpointDoc {
         method: "GET",

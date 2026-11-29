@@ -5,11 +5,12 @@ use crate::{
     config::PagingConfig,
     model::{
         Edge, EdgeCondition, EdgeFilter, EdgePage, EdgeSetReport, EdgeType, GraphExport,
-        ImportDraft, ImportEdge, ImportNode, ImportRef, ImportReport, Neighbor, NeighborDirection,
-        Node, NodeFilter, NodeKind, NodeKindProperty, NodePage, NodePatch, NodeSelector,
-        NodeWithMetadata, PackDraft, PackEdgeType, PackNodeKind, PackProperty, PackReport,
-        PropertyType, QueryOrder, QueryPage, QueryRequest, QuerySelect, ReachFilter,
-        RelationDirection, SearchPage, SortDirection, TagUsage,
+        ImportDraft, ImportEdge, ImportNode, ImportRef, ImportReport, NeighborDirection,
+        NeighborPage, Node, NodeFilter, NodeKind, NodeKindProperty, NodePage, NodePatch,
+        NodeSelector, NodeWithMetadata, PackDraft, PackEdgeType, PackNodeKind, PackProperty,
+        PackReport, PropertyType, QueryOrder, QueryPage, QueryRequest, QuerySelect, ReachFilter,
+        RelationDirection, SearchFilter, SearchMode, SearchPage, SearchScope, SortDirection,
+        TagUsage,
     },
     repository::graph::{GraphRepository, IdempotencyReservation},
 };
@@ -43,6 +44,8 @@ const EDGE_QUERY_FIELDS: [&str; 6] = [
 const NODE_ORDER_FIELDS: [&str; 4] = ["id", "name", "updated_at", "kind"];
 const EDGE_ORDER_FIELDS: [&str; 4] = ["source", "destination", "created_at", "edge_type"];
 const MAX_QUERY_ORDER: usize = 3;
+const MAX_FTS_TERMS: usize = 24;
+const FTS_PREFIX_MIN_LENGTH: usize = 4;
 
 #[derive(Clone)]
 pub struct GraphService {
@@ -643,24 +646,26 @@ impl GraphService {
         node_id: i64,
         direction: NeighborDirection,
         edge_type: Option<&str>,
-    ) -> Result<Vec<Neighbor>, ServiceError> {
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> Result<NeighborPage, ServiceError> {
         if let Some(name) = edge_type {
-            let exists = self
-                .repository
-                .list_edge_types()
-                .await?
-                .iter()
-                .any(|edge_type| edge_type.name == name);
-            if !exists {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "edge type '{name}' is not defined"
-                )));
-            }
+            self.validate_edge_type_name(name).await?;
         }
-        self.repository
-            .neighbors(node_id, direction, edge_type)
-            .await
-            .map_err(ServiceError::from)
+        let limit = limit
+            .unwrap_or(self.paging.max_limit)
+            .clamp(1, self.paging.max_limit);
+        let offset = offset.unwrap_or(0).max(0);
+        let (items, total) = self
+            .repository
+            .neighbors(node_id, direction, edge_type, limit, offset)
+            .await?;
+        Ok(NeighborPage {
+            items,
+            total,
+            limit,
+            offset,
+        })
     }
 
     async fn node_kind_names(&self, ids: &[i64]) -> Result<HashMap<i64, String>, ServiceError> {
@@ -704,31 +709,39 @@ impl GraphService {
 
     pub async fn search(
         &self,
-        query: Option<&str>,
-        tags: &[String],
-        properties: &serde_json::Map<String, serde_json::Value>,
+        filter: &SearchFilter,
+        snippet: bool,
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> Result<SearchPage, ServiceError> {
-        let query = query.map(str::trim).filter(|query| !query.is_empty());
-        let tags = normalize_tags(tags)?;
-        if query.is_none() && tags.is_empty() {
+        let text = filter
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let tags = normalize_tags(&filter.tags)?;
+        if text.is_none() && tags.is_empty() {
             return Err(ServiceError::UnprocessableEntity(
                 "provide q or at least one tag".to_string(),
             ));
         }
-        let fts_query = query.and_then(fts_query);
-        if fts_query.is_none() && tags.is_empty() {
+        let expression = text.and_then(|text| fts_expression(text, filter.mode));
+        if expression.is_none() && tags.is_empty() {
             return Err(ServiceError::UnprocessableEntity(
                 "q does not contain any searchable term".to_string(),
             ));
+        }
+        if let Some(kind) = &filter.kind {
+            self.validate_kind_name(kind).await?;
         }
         let limit = limit
             .unwrap_or(self.paging.default_limit)
             .clamp(1, self.paging.max_limit);
         let offset = offset.unwrap_or(0).max(0);
+        let mut effective = filter.clone();
+        effective.tags = tags;
         self.repository
-            .search_nodes(fts_query.as_deref(), &tags, properties, limit, offset)
+            .search_nodes(&effective, expression.as_deref(), snippet, limit, offset)
             .await
             .map_err(ServiceError::from)
     }
@@ -1000,6 +1013,31 @@ impl GraphService {
         if let Some(since) = &request.since {
             request.since = Some(validate_since(since)?);
         }
+        let text = request
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        request.fts_expression = match text {
+            Some(text) => Some(fts_expression(text, request.text_mode).ok_or_else(|| {
+                ServiceError::UnprocessableEntity(
+                    "q does not contain any searchable term".to_string(),
+                )
+            })?),
+            None => None,
+        };
+        if request.select == QuerySelect::Edges {
+            if request.fts_expression.is_some() {
+                return Err(ServiceError::UnprocessableEntity(
+                    "q requires select=nodes".to_string(),
+                ));
+            }
+            if request.scope != SearchScope::All {
+                return Err(ServiceError::UnprocessableEntity(
+                    "scope requires select=nodes".to_string(),
+                ));
+            }
+        }
         match request.select {
             QuerySelect::Nodes => self.query_nodes(&request, limit, offset).await,
             QuerySelect::Edges => self.query_edges(&request, limit, offset).await,
@@ -1019,17 +1057,7 @@ impl GraphService {
             ));
         }
         if let Some(kind) = &request.kind {
-            let exists = self
-                .repository
-                .list_node_kinds()
-                .await?
-                .iter()
-                .any(|node_kind| &node_kind.name == kind);
-            if !exists {
-                return Err(ServiceError::UnprocessableEntity(format!(
-                    "node kind '{kind}' is not defined"
-                )));
-            }
+            self.validate_kind_name(kind).await?;
         }
         if let Some(condition) = &request.has_edge {
             self.validate_edge_condition(condition, 0).await?;
@@ -1042,7 +1070,14 @@ impl GraphService {
         let mut effective = request.clone();
         effective.tags = normalize_tags(&request.tags)?;
         effective.reach = self.normalize_reach(&request.reach).await?;
-        effective.order = order;
+        effective.order = if effective.fts_expression.is_some() && request.order.is_empty() {
+            vec![QueryOrder {
+                field: "score".to_string(),
+                direction: SortDirection::Desc,
+            }]
+        } else {
+            order
+        };
         if let Some(since) = &effective.since {
             effective.since = Some(since.trim().to_string());
         }
@@ -1265,6 +1300,21 @@ impl GraphService {
         if !exists {
             return Err(ServiceError::UnprocessableEntity(format!(
                 "edge type '{name}' is not defined"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn validate_kind_name(&self, name: &str) -> Result<(), ServiceError> {
+        let exists = self
+            .repository
+            .list_node_kinds()
+            .await?
+            .iter()
+            .any(|node_kind| node_kind.name == name);
+        if !exists {
+            return Err(ServiceError::UnprocessableEntity(format!(
+                "node kind '{name}' is not defined"
             )));
         }
         Ok(())
@@ -1650,13 +1700,56 @@ fn normalize_tags(tags: &[String]) -> Result<Vec<String>, ServiceError> {
     Ok(normalized)
 }
 
-fn fts_query(text: &str) -> Option<String> {
-    let terms: Vec<String> = text
+fn fts_terms(text: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for term in text
         .split(|character: char| !character.is_alphanumeric())
         .filter(|term| !term.is_empty())
-        .map(|term| format!("\"{}\"", term.to_lowercase()))
-        .collect();
-    (!terms.is_empty()).then(|| terms.join(" OR "))
+        .map(|term| term.to_lowercase())
+    {
+        if terms.len() >= MAX_FTS_TERMS {
+            break;
+        }
+        if !terms.contains(&term) {
+            terms.push(term);
+        }
+    }
+    terms
+}
+
+fn fts_term_expression(term: &str) -> String {
+    if term.chars().count() >= FTS_PREFIX_MIN_LENGTH {
+        format!("(\"{term}\" OR {term}*)")
+    } else {
+        format!("\"{term}\"")
+    }
+}
+
+fn fts_expression(text: &str, mode: SearchMode) -> Option<String> {
+    if mode == SearchMode::Phrase {
+        let terms = fts_terms(text);
+        return (!terms.is_empty()).then(|| format!("\"{}\"", terms.join(" ")));
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for (index, chunk) in text.split('"').enumerate() {
+        let terms = fts_terms(chunk);
+        if terms.is_empty() {
+            continue;
+        }
+        if index % 2 == 1 {
+            segments.push(format!("\"{}\"", terms.join(" ")));
+        } else {
+            segments.extend(terms.iter().map(|term| fts_term_expression(term)));
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let operator = match mode {
+        SearchMode::Any => " OR ",
+        SearchMode::All | SearchMode::Phrase => " AND ",
+    };
+    Some(segments.join(operator))
 }
 
 #[cfg(test)]
@@ -1703,6 +1796,27 @@ mod tests {
             GraphService::new(repository, crate::config::PagingConfig::default()),
             pool,
         )
+    }
+
+    fn search_args(text: Option<&str>, tags: &[&str]) -> SearchFilter {
+        SearchFilter {
+            text: text.map(str::to_string),
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    async fn neighbor_items(
+        service: &GraphService,
+        node_id: i64,
+        direction: NeighborDirection,
+        edge_type: Option<&str>,
+    ) -> Vec<crate::model::Neighbor> {
+        service
+            .neighbors(node_id, direction, edge_type, None, None)
+            .await
+            .unwrap()
+            .items
     }
 
     fn node_kind(name: &str) -> NodeKind {
@@ -1883,7 +1997,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             service
-                .search(Some("ada lovelace"), &[], &Default::default(), None, None)
+                .search(&search_args(Some("ada lovelace"), &[]), false, None, None)
                 .await
                 .unwrap()
                 .hits
@@ -1897,7 +2011,7 @@ mod tests {
         );
         assert!(
             service
-                .search(Some("ada lovelace"), &[], &Default::default(), None, None)
+                .search(&search_args(Some("ada lovelace"), &[]), false, None, None)
                 .await
                 .unwrap()
                 .hits
@@ -1929,10 +2043,7 @@ mod tests {
         };
         service.add_edge(&edge).await.unwrap();
         service.add_edge(&edge).await.unwrap();
-        let neighbors = service
-            .neighbors(ada.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
+        let neighbors = neighbor_items(&service, ada.id, NeighborDirection::Outgoing, None).await;
         assert_eq!(neighbors.len(), 1);
         assert_eq!(neighbors[0].node, bob);
         assert_eq!(neighbors[0].direction, RelationDirection::Outgoing);
@@ -1940,10 +2051,8 @@ mod tests {
         assert!(!edge.created_at.is_empty());
         assert_eq!(neighbors[0].edge, edge);
         assert!(
-            service
-                .neighbors(bob.id, NeighborDirection::Outgoing, None)
+            neighbor_items(&service, bob.id, NeighborDirection::Outgoing, None)
                 .await
-                .unwrap()
                 .is_empty()
         );
         service.remove_edge(&edge).await.unwrap();
@@ -1952,10 +2061,8 @@ mod tests {
             ServiceError::EntityNotFound
         );
         assert!(
-            service
-                .neighbors(ada.id, NeighborDirection::Outgoing, None)
+            neighbor_items(&service, ada.id, NeighborDirection::Outgoing, None)
                 .await
-                .unwrap()
                 .is_empty()
         );
     }
@@ -2015,30 +2122,25 @@ mod tests {
             .await
             .unwrap();
 
-        let incoming = service
-            .neighbors(bob.id, NeighborDirection::Incoming, None)
-            .await
-            .unwrap();
+        let incoming = neighbor_items(&service, bob.id, NeighborDirection::Incoming, None).await;
         assert_eq!(incoming.len(), 1);
         assert_eq!(incoming[0].direction, RelationDirection::Ingoing);
         assert_eq!(incoming[0].node, ada);
 
-        let both = service
-            .neighbors(ada.id, NeighborDirection::Both, None)
-            .await
-            .unwrap();
+        let both = neighbor_items(&service, ada.id, NeighborDirection::Both, None).await;
         assert_eq!(both.len(), 1);
         assert_eq!(both[0].direction, RelationDirection::Outgoing);
 
-        let filtered = service
-            .neighbors(bob.id, NeighborDirection::Incoming, Some("knows"))
-            .await
-            .unwrap();
+        let filtered =
+            neighbor_items(&service, bob.id, NeighborDirection::Incoming, Some("knows")).await;
         assert_eq!(filtered.len(), 1);
-        let unmatched = service
-            .neighbors(bob.id, NeighborDirection::Incoming, Some("contains"))
-            .await
-            .unwrap();
+        let unmatched = neighbor_items(
+            &service,
+            bob.id,
+            NeighborDirection::Incoming,
+            Some("contains"),
+        )
+        .await;
         assert!(unmatched.is_empty());
     }
 
@@ -2047,7 +2149,7 @@ mod tests {
         let service = service().await;
         assert!(matches!(
             service
-                .neighbors(1, NeighborDirection::Outgoing, Some("nope"))
+                .neighbors(1, NeighborDirection::Outgoing, Some("nope"), None, None)
                 .await,
             Err(ServiceError::UnprocessableEntity(_))
         ));
@@ -2095,11 +2197,14 @@ mod tests {
             Err(ServiceError::UnprocessableEntity(_))
         ));
         assert!(
-            service
-                .neighbors(file.id, NeighborDirection::Incoming, Some("implements"))
-                .await
-                .unwrap()
-                .is_empty()
+            neighbor_items(
+                &service,
+                file.id,
+                NeighborDirection::Incoming,
+                Some("implements")
+            )
+            .await
+            .is_empty()
         );
     }
 
@@ -2330,13 +2435,16 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(removed, expected);
 
-        let mut targets: Vec<i64> = service
-            .neighbors(other_task, NeighborDirection::Outgoing, Some("depends_on"))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|neighbor| neighbor.node.id)
-            .collect();
+        let mut targets: Vec<i64> = neighbor_items(
+            &service,
+            other_task,
+            NeighborDirection::Outgoing,
+            Some("depends_on"),
+        )
+        .await
+        .into_iter()
+        .map(|neighbor| neighbor.node.id)
+        .collect();
         targets.sort_unstable();
         assert_eq!(targets, vec![third.id]);
 
@@ -2346,11 +2454,14 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.removed, vec![third.id]);
         assert!(
-            service
-                .neighbors(other_task, NeighborDirection::Outgoing, Some("depends_on"))
-                .await
-                .unwrap()
-                .is_empty()
+            neighbor_items(
+                &service,
+                other_task,
+                NeighborDirection::Outgoing,
+                Some("depends_on")
+            )
+            .await
+            .is_empty()
         );
     }
 
@@ -2393,13 +2504,16 @@ mod tests {
             "expected the single_outgoing trigger to fire, got {error}"
         );
 
-        let survivors: Vec<i64> = service
-            .neighbors(task, NeighborDirection::Outgoing, Some("primary_goal"))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|neighbor| neighbor.node.id)
-            .collect();
+        let survivors: Vec<i64> = neighbor_items(
+            &service,
+            task,
+            NeighborDirection::Outgoing,
+            Some("primary_goal"),
+        )
+        .await
+        .into_iter()
+        .map(|neighbor| neighbor.node.id)
+        .collect();
         assert_eq!(
             survivors,
             vec![goal],
@@ -3221,13 +3335,16 @@ mod tests {
         assert_eq!(report.removed, vec![first.id]);
         assert!(report.added.is_empty());
 
-        let remaining: Vec<i64> = service
-            .neighbors(task, NeighborDirection::Incoming, Some("depends_on"))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|neighbor| neighbor.node.id)
-            .collect();
+        let remaining: Vec<i64> = neighbor_items(
+            &service,
+            task,
+            NeighborDirection::Incoming,
+            Some("depends_on"),
+        )
+        .await
+        .into_iter()
+        .map(|neighbor| neighbor.node.id)
+        .collect();
         assert_eq!(remaining, vec![second.id]);
     }
 
@@ -3266,13 +3383,16 @@ mod tests {
             .unwrap();
         assert_eq!(report.kept, vec![task]);
 
-        let kept = service
-            .neighbors(other_task, NeighborDirection::Outgoing, Some("depends_on"))
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|neighbor| neighbor.node.id == task)
-            .expect("kept edge");
+        let kept = neighbor_items(
+            &service,
+            other_task,
+            NeighborDirection::Outgoing,
+            Some("depends_on"),
+        )
+        .await
+        .into_iter()
+        .find(|neighbor| neighbor.node.id == task)
+        .expect("kept edge");
         assert_eq!(kept.edge_properties, r#"{"note":"keep me"}"#);
         assert_eq!(kept.edge_version, 1, "a keep must not rewrite the edge row");
     }
@@ -3704,10 +3824,13 @@ mod tests {
         }
         assert_eq!(accepted, 1);
         assert_eq!(rejected, 7);
-        let edges = service
-            .neighbors(goal.id, NeighborDirection::Outgoing, Some("belongs_to"))
-            .await
-            .unwrap();
+        let edges = neighbor_items(
+            &service,
+            goal.id,
+            NeighborDirection::Outgoing,
+            Some("belongs_to"),
+        )
+        .await;
         assert_eq!(edges.len(), 1);
 
         drop(service);
@@ -3831,9 +3954,8 @@ mod tests {
 
         let page = service
             .search(
-                Some("pioneer computing"),
-                &[],
-                &Default::default(),
+                &search_args(Some("pioneer computing"), &[]),
+                false,
                 None,
                 None,
             )
@@ -3867,13 +3989,7 @@ mod tests {
             .unwrap();
 
         let page = service
-            .search(
-                None,
-                &["alpha".to_string(), "beta".to_string()],
-                &Default::default(),
-                None,
-                None,
-            )
+            .search(&search_args(None, &["alpha", "beta"]), false, None, None)
             .await
             .unwrap();
         assert_eq!(page.total, 1);
@@ -3882,9 +3998,8 @@ mod tests {
 
         let combined = service
             .search(
-                Some("shared"),
-                &["alpha".to_string()],
-                &Default::default(),
+                &search_args(Some("shared"), &["alpha"]),
+                false,
                 Some(1),
                 Some(0),
             )
@@ -3901,13 +4016,13 @@ mod tests {
         let service = service().await;
         assert!(matches!(
             service
-                .search(Some("   "), &[], &Default::default(), None, None)
+                .search(&search_args(Some("   "), &[]), false, None, None)
                 .await,
             Err(ServiceError::UnprocessableEntity(_))
         ));
         assert!(matches!(
             service
-                .search(None, &[], &Default::default(), None, None)
+                .search(&search_args(None, &[]), false, None, None)
                 .await,
             Err(ServiceError::UnprocessableEntity(_))
         ));
@@ -3937,7 +4052,7 @@ mod tests {
             .0;
         assert_eq!(
             service
-                .search(Some("pioneer"), &[], &Default::default(), None, None)
+                .search(&search_args(Some("pioneer"), &[]), false, None, None)
                 .await
                 .unwrap()
                 .total,
@@ -3950,14 +4065,14 @@ mod tests {
 
         assert_eq!(
             service
-                .search(Some("pioneer"), &[], &Default::default(), None, None)
+                .search(&search_args(Some("pioneer"), &[]), false, None, None)
                 .await
                 .unwrap()
                 .total,
             0
         );
         let page = service
-            .search(Some("logician"), &[], &Default::default(), None, None)
+            .search(&search_args(Some("logician"), &[]), false, None, None)
             .await
             .unwrap();
         assert_eq!(page.total, 1);
@@ -4930,10 +5045,7 @@ mod tests {
             .unwrap();
         assert_eq!(renamed.name, "renamed task");
 
-        let neighbors = service
-            .neighbors(task.id, NeighborDirection::Outgoing, None)
-            .await
-            .unwrap();
+        let neighbors = neighbor_items(&service, task.id, NeighborDirection::Outgoing, None).await;
         assert_eq!(neighbors.len(), 1);
         assert_eq!(neighbors[0].node.id, goal.id);
     }
@@ -5367,9 +5479,12 @@ mod tests {
 
         let found = service
             .search(
-                Some("portable"),
-                &[],
-                &property_filter(serde_json::json!({"status": "draft"})).properties,
+                &SearchFilter {
+                    text: Some("portable".to_string()),
+                    properties: property_filter(serde_json::json!({"status": "draft"})).properties,
+                    ..Default::default()
+                },
+                false,
                 None,
                 None,
             )
@@ -5433,10 +5548,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let neighbors = service
-            .neighbors(first.id, NeighborDirection::Outgoing, Some("relates"))
-            .await
-            .unwrap();
+        let neighbors = neighbor_items(
+            &service,
+            first.id,
+            NeighborDirection::Outgoing,
+            Some("relates"),
+        )
+        .await;
         assert_eq!(neighbors[0].edge_properties, r#"{"weight":2}"#);
 
         let third = service
@@ -5456,10 +5574,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let neighbors = service
-            .neighbors(first.id, NeighborDirection::Outgoing, Some("relates"))
-            .await
-            .unwrap();
+        let neighbors = neighbor_items(
+            &service,
+            first.id,
+            NeighborDirection::Outgoing,
+            Some("relates"),
+        )
+        .await;
         let second_edge = neighbors
             .iter()
             .find(|neighbor| neighbor.node.id == second.id)
@@ -5491,10 +5612,13 @@ mod tests {
             })
             .await
             .unwrap();
-        let neighbors = service
-            .neighbors(first.id, NeighborDirection::Outgoing, Some("relates"))
-            .await
-            .unwrap();
+        let neighbors = neighbor_items(
+            &service,
+            first.id,
+            NeighborDirection::Outgoing,
+            Some("relates"),
+        )
+        .await;
         assert_eq!(neighbors[0].edge_properties, "{}");
     }
 
@@ -5517,10 +5641,13 @@ mod tests {
         let report = service.import_graph(&draft).await.unwrap();
         assert_eq!(report.edges_created(), 1);
         let task_id = report.nodes[0].id;
-        let neighbors = service
-            .neighbors(task_id, NeighborDirection::Outgoing, Some("part_of"))
-            .await
-            .unwrap();
+        let neighbors = neighbor_items(
+            &service,
+            task_id,
+            NeighborDirection::Outgoing,
+            Some("part_of"),
+        )
+        .await;
         assert_eq!(neighbors[0].edge_properties, r#"{"weight":1}"#);
 
         edge.properties = Some(serde_json::json!({"weight": 2}));
@@ -5535,10 +5662,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.edges_existing(), 1);
-        let neighbors = service
-            .neighbors(task_id, NeighborDirection::Outgoing, Some("part_of"))
-            .await
-            .unwrap();
+        let neighbors = neighbor_items(
+            &service,
+            task_id,
+            NeighborDirection::Outgoing,
+            Some("part_of"),
+        )
+        .await;
         assert_eq!(neighbors[0].edge_properties, r#"{"weight":2}"#);
     }
 
@@ -5620,10 +5750,13 @@ mod tests {
             .set_edge_properties(&edge, &serde_json::json!({"weight": 2, "tag": "a"}))
             .await
             .unwrap();
-        let neighbors = service
-            .neighbors(first.id, NeighborDirection::Outgoing, Some("relates"))
-            .await
-            .unwrap();
+        let neighbors = neighbor_items(
+            &service,
+            first.id,
+            NeighborDirection::Outgoing,
+            Some("relates"),
+        )
+        .await;
         let stored: serde_json::Value =
             serde_json::from_str(&neighbors[0].edge_properties).unwrap();
         assert_eq!(stored, serde_json::json!({"weight": 2, "tag": "a"}));
@@ -5632,10 +5765,13 @@ mod tests {
             .set_edge_properties(&edge, &serde_json::json!({}))
             .await
             .unwrap();
-        let neighbors = service
-            .neighbors(first.id, NeighborDirection::Outgoing, Some("relates"))
-            .await
-            .unwrap();
+        let neighbors = neighbor_items(
+            &service,
+            first.id,
+            NeighborDirection::Outgoing,
+            Some("relates"),
+        )
+        .await;
         assert_eq!(neighbors[0].edge_properties, "{}");
 
         assert!(matches!(
@@ -7089,7 +7225,7 @@ mod tests {
             .unwrap()
             .0;
         let page = service
-            .search(Some("Lovelace"), &[], &Default::default(), None, None)
+            .search(&search_args(Some("Lovelace"), &[]), false, None, None)
             .await
             .unwrap();
         assert_eq!(page.total, 1);
@@ -7414,5 +7550,403 @@ mod tests {
         assert_eq!(export.edges.len(), 1);
         assert_eq!(export.edges[0].source, first.id);
         assert_eq!(export.edges[0].destination, second.id);
+    }
+
+    #[tokio::test]
+    async fn search_ands_terms_by_default_and_widens_with_mode_any() {
+        let service = service().await;
+        let kind_id = seed_person(&service).await;
+        let both = service
+            .create_node(
+                &described_node(kind_id, "retry safety", "one transaction"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .0;
+        let one = service
+            .create_node(&described_node(kind_id, "retry only", "nothing else"), &[])
+            .await
+            .unwrap()
+            .0;
+
+        let all = service
+            .search(&search_args(Some("retry safety"), &[]), false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(all.total, 1);
+        assert_eq!(all.hits[0].node.id, both.id);
+
+        let any = service
+            .search(
+                &SearchFilter {
+                    text: Some("retry safety".to_string()),
+                    mode: SearchMode::Any,
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(any.total, 2);
+        assert!(any.hits.iter().any(|hit| hit.node.id == one.id));
+    }
+
+    #[tokio::test]
+    async fn search_matches_stems_and_prefixes() {
+        let service = service().await;
+        let kind_id = seed_person(&service).await;
+        service
+            .create_node(&described_node(kind_id, "retrieve", "the value"), &[])
+            .await
+            .unwrap();
+
+        let stemmed = service
+            .search(&search_args(Some("retrieval"), &[]), false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(stemmed.total, 1);
+
+        let prefixed = service
+            .search(&search_args(Some("retr"), &[]), false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(prefixed.total, 1);
+
+        let short = service
+            .search(&search_args(Some("ret"), &[]), false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(short.total, 0);
+    }
+
+    #[tokio::test]
+    async fn search_honours_quoted_and_whole_query_phrases() {
+        let service = service().await;
+        let kind_id = seed_person(&service).await;
+        let adjacent = service
+            .create_node(
+                &described_node(kind_id, "adjacent", "alpha beta gamma"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .0;
+        service
+            .create_node(
+                &described_node(kind_id, "split", "alpha something beta"),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let quoted = service
+            .search(&search_args(Some("\"beta gamma\""), &[]), false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(quoted.total, 1);
+        assert_eq!(quoted.hits[0].node.id, adjacent.id);
+
+        let whole = service
+            .search(
+                &SearchFilter {
+                    text: Some("beta gamma".to_string()),
+                    mode: SearchMode::Phrase,
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(whole.total, 1);
+        assert_eq!(whole.hits[0].node.id, adjacent.id);
+    }
+
+    #[tokio::test]
+    async fn search_filters_by_kind_and_scope() {
+        let service = service().await;
+        let person = seed_person(&service).await;
+        let other = seeded_kind(&service, "decision").await;
+        let person_node = service
+            .create_node(&described_node(person, "shared text", "shared body"), &[])
+            .await
+            .unwrap()
+            .0;
+        service
+            .create_node(
+                &described_node(other, "shared text too", "shared body"),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let filtered = service
+            .search(
+                &SearchFilter {
+                    kind: Some("person".to_string()),
+                    ..search_args(Some("shared"), &[])
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.hits[0].node.id, person_node.id);
+
+        assert!(matches!(
+            service
+                .search(
+                    &SearchFilter {
+                        kind: Some("bogus".to_string()),
+                        ..search_args(Some("shared"), &[])
+                    },
+                    false,
+                    None,
+                    None,
+                )
+                .await,
+            Err(ServiceError::UnprocessableEntity(_))
+        ));
+
+        let task = service
+            .upsert_node(&node(seeded_kind(&service, "task").await, "work item", ""))
+            .await
+            .unwrap();
+        let change = service
+            .upsert_node(&node(seeded_kind(&service, "change").await, "commit", ""))
+            .await
+            .unwrap();
+        let implements = seeded_edge_type(&service, "implements").await;
+        service
+            .add_edge(&Edge {
+                source: change.id,
+                destination: task.id,
+                edge_type_id: implements,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let active = service
+            .search(
+                &SearchFilter {
+                    scope: SearchScope::Active,
+                    ..search_args(Some("work item"), &[])
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(active.total, 0);
+
+        let resolved = service
+            .search(
+                &SearchFilter {
+                    scope: SearchScope::Resolved,
+                    ..search_args(Some("work item"), &[])
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.total, 1);
+
+        let all = service
+            .search(&search_args(Some("work item"), &[]), false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(all.total, 1);
+    }
+
+    #[tokio::test]
+    async fn search_returns_a_snippet_only_when_asked() {
+        let service = service().await;
+        let kind_id = seed_person(&service).await;
+        service
+            .create_node(
+                &described_node(kind_id, "snippet", "the retrieval of a value"),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let plain = service
+            .search(&search_args(Some("retrieval"), &[]), false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(plain.hits[0].snippet, None);
+
+        let marked = service
+            .search(&search_args(Some("retrieval"), &[]), true, None, None)
+            .await
+            .unwrap();
+        let snippet = marked.hits[0].snippet.clone().expect("snippet");
+        assert!(snippet.contains("[retrieval]"), "got {snippet}");
+    }
+
+    #[tokio::test]
+    async fn search_scores_rank_name_matches_first() {
+        let service = service().await;
+        let kind_id = seed_person(&service).await;
+        service
+            .create_node(&described_node(kind_id, "unrelated", "retry safety"), &[])
+            .await
+            .unwrap();
+        let named = service
+            .create_node(&described_node(kind_id, "retry safety", "unrelated"), &[])
+            .await
+            .unwrap()
+            .0;
+
+        let page = service
+            .search(&search_args(Some("retry safety"), &[]), false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.hits[0].node.id, named.id);
+        assert!(page.hits[0].score > page.hits[1].score);
+    }
+
+    #[tokio::test]
+    async fn neighbors_pages_with_a_total_across_both_directions() {
+        let service = service().await;
+        let kind_id = seed_person(&service).await;
+        let hub = service
+            .upsert_node(&node(kind_id, "hub", ""))
+            .await
+            .unwrap();
+        let knows = service
+            .create_edge_type(&edge_type("knows", ""))
+            .await
+            .unwrap();
+        let mut spokes = Vec::new();
+        for index in 0..3 {
+            let spoke = service
+                .upsert_node(&node(kind_id, &format!("spoke{index}"), ""))
+                .await
+                .unwrap();
+            service
+                .add_edge(&Edge {
+                    source: hub.id,
+                    destination: spoke.id,
+                    edge_type_id: knows.id,
+                    created_at: String::new(),
+                })
+                .await
+                .unwrap();
+            spokes.push(spoke);
+        }
+        let upstream = service
+            .upsert_node(&node(kind_id, "upstream", ""))
+            .await
+            .unwrap();
+        service
+            .add_edge(&Edge {
+                source: upstream.id,
+                destination: hub.id,
+                edge_type_id: knows.id,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let first = service
+            .neighbors(hub.id, NeighborDirection::Both, None, Some(2), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(first.total, 4);
+        assert_eq!(first.items.len(), 2);
+        assert_eq!(first.limit, 2);
+        assert_eq!(first.offset, 0);
+        assert_eq!(first.items[0].direction, RelationDirection::Outgoing);
+
+        let second = service
+            .neighbors(hub.id, NeighborDirection::Both, None, Some(2), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(second.total, 4);
+        assert_eq!(second.items.len(), 2);
+        assert_eq!(second.items[0].direction, RelationDirection::Outgoing);
+        assert_eq!(second.items[1].direction, RelationDirection::Ingoing);
+        assert_eq!(second.items[1].node.id, upstream.id);
+
+        let tail = service
+            .neighbors(hub.id, NeighborDirection::Both, None, Some(2), Some(3))
+            .await
+            .unwrap();
+        assert_eq!(tail.items.len(), 1);
+        assert_eq!(tail.items[0].direction, RelationDirection::Ingoing);
+    }
+
+    #[tokio::test]
+    async fn query_applies_q_scope_and_relevance_order() {
+        let service = service().await;
+        let kind_id = seed_person(&service).await;
+        service
+            .create_node(&described_node(kind_id, "unrelated", "retry safety"), &[])
+            .await
+            .unwrap();
+        let named = service
+            .create_node(&described_node(kind_id, "retry safety", "unrelated"), &[])
+            .await
+            .unwrap()
+            .0;
+        service
+            .create_node(&described_node(kind_id, "third", "unrelated"), &[])
+            .await
+            .unwrap();
+
+        let page = service
+            .query(&QueryRequest {
+                text: Some("retry safety".to_string()),
+                fields: vec!["id".to_string()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items[0]["id"], serde_json::json!(named.id));
+
+        assert!(matches!(
+            service
+                .query(&QueryRequest {
+                    text: Some("!!!".to_string()),
+                    ..Default::default()
+                })
+                .await,
+            Err(ServiceError::UnprocessableEntity(_))
+        ));
+
+        assert!(matches!(
+            service
+                .query(&QueryRequest {
+                    select: QuerySelect::Edges,
+                    text: Some("retry".to_string()),
+                    ..Default::default()
+                })
+                .await,
+            Err(ServiceError::UnprocessableEntity(_))
+        ));
+
+        let scoped = service
+            .query(&QueryRequest {
+                scope: SearchScope::Resolved,
+                text: Some("retry".to_string()),
+                fields: vec!["id".to_string()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(scoped.total, 0);
     }
 }

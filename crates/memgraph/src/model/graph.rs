@@ -97,11 +97,43 @@ pub enum NeighborDirection {
     Both,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchScope {
     Active,
+    #[default]
     All,
     Resolved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMode {
+    #[default]
+    All,
+    Any,
+    Phrase,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchFilter {
+    pub text: Option<String>,
+    pub mode: SearchMode,
+    pub kind: Option<String>,
+    pub scope: SearchScope,
+    pub tags: Vec<String>,
+    pub properties: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for SearchFilter {
+    fn default() -> Self {
+        Self {
+            text: None,
+            mode: SearchMode::All,
+            kind: None,
+            scope: SearchScope::All,
+            tags: Vec::new(),
+            properties: serde_json::Map::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,10 +196,19 @@ pub struct Neighbor {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct NeighborPage {
+    pub items: Vec<Neighbor>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
     pub node: Node,
     pub score: f64,
     pub tags: Vec<String>,
+    pub snippet: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -326,6 +367,10 @@ pub struct QueryRequest {
     pub kind: Option<String>,
     pub name: Option<String>,
     pub name_contains: Option<String>,
+    pub scope: SearchScope,
+    pub text: Option<String>,
+    pub text_mode: SearchMode,
+    pub fts_expression: Option<String>,
     pub tags: Vec<String>,
     pub properties: serde_json::Map<String, serde_json::Value>,
     pub has_edge: Option<EdgeCondition>,

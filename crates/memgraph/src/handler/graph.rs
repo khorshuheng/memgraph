@@ -11,8 +11,8 @@ use crate::{
             CreateNodeKindParameters, CreateNodeParameters, DeleteEdgeParameters,
             EdgeListParameters, EdgeListResponse, EdgeSetResponse, EdgeTypeResponse, FillNames,
             GraphExportResponse, ImportParameters, ImportReportResponse, ListNodesParameters,
-            ListNodesResponse, NeighborParameters, NeighborResponse, NodeKindResponse,
-            NodeResponse, PackReportResponse, QueryParameters, QueryResponse,
+            ListNodesResponse, NeighborListResponse, NeighborParameters, NeighborResponse,
+            NodeKindResponse, NodeResponse, PackReportResponse, QueryParameters, QueryResponse,
             ReplaceEdgeSetParameters, ReplaceTagsParameters, SearchHitResponse, SearchParameters,
             SearchResponse, TagUsageResponse, UpdateEdgeParameters, UpdateNodeParameters,
             VocabularyResponse,
@@ -85,6 +85,19 @@ fn project_value(
         }
     }
     Ok(serde_json::Value::Object(projected))
+}
+
+fn validate_projection(fields: &[String]) -> Result<(), ApiError> {
+    for field in fields {
+        if !NODE_PROJECTION_FIELDS.contains(&field.as_str()) {
+            return Err(ApiError::unprocessable(format!(
+                "field '{field}' is not projectable; allowed: {}",
+                NODE_PROJECTION_FIELDS.join(", ")
+            ))
+            .with_field("fields"));
+        }
+    }
+    Ok(())
 }
 
 fn project_node(node: NodeResponse, fields: &[String]) -> Result<serde_json::Value, ApiError> {
@@ -600,38 +613,59 @@ pub async fn replace_edges(
     get,
     path = "/nodes/{node_id}/neighbors",
     params(NeighborParameters, ("node_id" = i64, Path, description = "Node id")),
-    responses((status = 200, description = "Neighbors of a node", body = ApiList<NeighborResponse>))
+    responses((status = 200, description = "Neighbors of a node", body = ApiSuccess<NeighborListResponse>))
 )]
 pub async fn list_neighbors(
     State(state): State<AppState>,
     Path(node_id): Path<i64>,
     Query(params): Query<NeighborParameters>,
-) -> Result<ApiList<NeighborResponse>, ApiError> {
-    let neighbors = state
+) -> Result<ApiSuccess<NeighborListResponse>, ApiError> {
+    let fields = params.field_list().map_err(ApiError::unprocessable)?;
+    validate_projection(&fields)?;
+    let page = state
         .graph_service
         .neighbors(
             node_id,
             params.direction.into(),
             params.edge_type.as_deref(),
+            params.limit,
+            params.offset,
         )
         .await?;
-    let ids: Vec<i64> = neighbors.iter().map(|neighbor| neighbor.node.id).collect();
+    let ids: Vec<i64> = page.items.iter().map(|neighbor| neighbor.node.id).collect();
     let mut tags = state.graph_service.node_tags_for_ids(&ids).await?;
     let mut properties = state.graph_service.node_properties_for_ids(&ids).await?;
-    let mut items: Vec<NeighborResponse> = neighbors
-        .into_iter()
+    let mut nodes: Vec<NodeResponse> = page
+        .items
+        .iter()
         .map(|neighbor| {
             let node_tags = tags.remove(&neighbor.node.id).unwrap_or_default();
             let node_properties = properties
                 .remove(&neighbor.node.id)
                 .unwrap_or_else(|| serde_json::json!({}));
-            NeighborResponse::with_tags_and_properties(neighbor, node_tags, node_properties)
+            NodeResponse::with_tags_and_properties(
+                neighbor.node.clone(),
+                node_tags,
+                node_properties,
+            )
         })
         .collect();
-    fill_names(&state, &mut items).await?;
-    Ok(ApiList {
+    fill_names(&state, &mut nodes).await?;
+    let mut items = Vec::with_capacity(page.items.len());
+    for (neighbor, node) in page.items.into_iter().zip(nodes) {
+        items.push(NeighborResponse::with_node(
+            neighbor,
+            project_node(node, &fields)?,
+        ));
+    }
+    Ok(ApiSuccess {
         status: StatusCode::OK,
-        items,
+        data: NeighborListResponse {
+            items,
+            total: page.total,
+            limit: page.limit,
+            offset: page.offset,
+        },
     })
 }
 
@@ -770,16 +804,14 @@ pub async fn search(
     State(state): State<AppState>,
     Query(params): Query<SearchParameters>,
 ) -> Result<ApiSuccess<SearchResponse>, ApiError> {
-    let tags = params.tag_list();
-    let properties = params
-        .property_filter()
-        .map_err(|message| ApiError::unprocessable(message).with_field("properties"))?;
+    let filter = params.filter().map_err(ApiError::unprocessable)?;
+    let fields = params.field_list().map_err(ApiError::unprocessable)?;
+    validate_projection(&fields)?;
     let page = state
         .graph_service
         .search(
-            params.q.as_deref(),
-            &tags,
-            &properties,
+            &filter,
+            params.snippet.unwrap_or(false),
             params.limit,
             params.offset,
         )
@@ -789,32 +821,37 @@ pub async fn search(
         .graph_service
         .node_properties_for_ids(&hit_ids)
         .await?;
-    let mut data = SearchResponse {
-        items: page
-            .hits
-            .into_iter()
-            .map(|hit| {
-                let node_properties = properties
-                    .remove(&hit.node.id)
-                    .unwrap_or_else(|| serde_json::json!({}));
-                SearchHitResponse {
-                    node: NodeResponse::with_tags_and_properties(
-                        hit.node,
-                        hit.tags,
-                        node_properties,
-                    ),
-                    score: hit.score,
-                }
-            })
-            .collect(),
-        total: page.total,
-        limit: page.limit,
-        offset: page.offset,
-    };
-    fill_names(&state, &mut data).await?;
+    let mut nodes: Vec<NodeResponse> = page
+        .hits
+        .iter()
+        .map(|hit| {
+            let node_properties = properties
+                .remove(&hit.node.id)
+                .unwrap_or_else(|| serde_json::json!({}));
+            NodeResponse::with_tags_and_properties(
+                hit.node.clone(),
+                hit.tags.clone(),
+                node_properties,
+            )
+        })
+        .collect();
+    fill_names(&state, &mut nodes).await?;
+    let mut items = Vec::with_capacity(nodes.len());
+    for (node, hit) in nodes.into_iter().zip(page.hits.iter()) {
+        items.push(SearchHitResponse {
+            node: project_node(node, &fields)?,
+            score: hit.score,
+            snippet: hit.snippet.clone(),
+        });
+    }
     Ok(ApiSuccess {
         status: StatusCode::OK,
-        data,
+        data: SearchResponse {
+            items,
+            total: page.total,
+            limit: page.limit,
+            offset: page.offset,
+        },
     })
 }
 
@@ -881,6 +918,7 @@ pub async fn graph_health(
 mod tests {
     use super::*;
     use crate::config::{AppConfig, DatabaseConfig, PagingConfig, ServerConfig};
+    use crate::dto::graph::QueryWhereParameters;
     use crate::dto::graph::{
         ImportConflictParameters, ImportNodeParameters, NeighborDirection, NodeSelectorParameters,
         PackEdgeTypeParameters, PackNodeKindParameters, PackPropertyParameters,
@@ -1067,11 +1105,17 @@ mod tests {
                 properties: None,
                 limit: None,
                 offset: None,
+                ..Default::default()
             },
         )
         .await
         .expect("search");
-        let ids: Vec<i64> = found.data.items.iter().map(|hit| hit.node.id).collect();
+        let ids: Vec<i64> = found
+            .data
+            .items
+            .iter()
+            .map(|hit| hit.node["id"].as_i64().expect("id"))
+            .collect();
         assert!(ids.contains(&described.id));
         assert!(ids.contains(&bodied.id));
         assert_eq!(found.data.total, 2);
@@ -1092,12 +1136,13 @@ mod tests {
                 properties: None,
                 limit: None,
                 offset: None,
+                ..Default::default()
             },
         )
         .await
         .expect("tag only search");
         assert_eq!(tag_only.data.items.len(), 1);
-        assert_eq!(tag_only.data.items[0].node.id, both.id);
+        assert_eq!(tag_only.data.items[0].node["id"].as_i64(), Some(both.id));
 
         let combined = search_handler(
             &state,
@@ -1107,11 +1152,172 @@ mod tests {
                 properties: None,
                 limit: None,
                 offset: None,
+                ..Default::default()
             },
         )
         .await
         .expect("combined search");
         assert_eq!(combined.data.total, 2);
+    }
+
+    #[tokio::test]
+    async fn search_projects_fields_and_returns_snippets() {
+        let state = test_state().await;
+        let kind = seed_kind(&state, "decision").await;
+        let node = new_node(
+            &state,
+            kind,
+            "retry safety",
+            "the retrieval of a value",
+            "body",
+            &[],
+        )
+        .await;
+
+        let found = search_handler(
+            &state,
+            SearchParameters {
+                q: Some("retrieval".to_string()),
+                fields: Some("id,name".to_string()),
+                snippet: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("search");
+        let hit = &found.data.items[0];
+        assert_eq!(hit.node["id"], serde_json::json!(node.id));
+        assert_eq!(hit.node["name"], serde_json::json!("retry safety"));
+        assert!(hit.node.get("content").is_none());
+        assert!(
+            hit.snippet
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[retrieval]")
+        );
+
+        let error = search_handler(
+            &state,
+            SearchParameters {
+                q: Some("retrieval".to_string()),
+                fields: Some("bogus".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("unknown field rejected");
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn search_filters_by_kind_over_http() {
+        let state = test_state().await;
+        let first = seed_kind(&state, "decision").await;
+        let second = seed_kind(&state, "test").await;
+        new_node(&state, first, "shared text", "", "", &[]).await;
+        new_node(&state, second, "shared text", "", "", &[]).await;
+
+        let found = search_handler(
+            &state,
+            SearchParameters {
+                q: Some("shared".to_string()),
+                kind: Some("test".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("search");
+        assert_eq!(found.data.total, 1);
+
+        let error = search_handler(
+            &state,
+            SearchParameters {
+                q: Some("shared".to_string()),
+                kind: Some("bogus".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("unknown kind rejected");
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn query_handler_accepts_full_text_and_scope() {
+        let state = test_state().await;
+        let kind = seed_kind(&state, "task").await;
+        let matched = new_node(&state, kind, "retry safety", "", "", &[]).await;
+        new_node(&state, kind, "unrelated", "", "", &[]).await;
+
+        let page = query(
+            State(state.clone()),
+            Json(QueryParameters {
+                filter: QueryWhereParameters {
+                    q: Some("retry safety".to_string()),
+                    ..Default::default()
+                },
+                fields: vec!["id".to_string()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("query");
+        assert_eq!(page.data.total, 1);
+        assert_eq!(page.data.items[0]["id"], serde_json::json!(matched.id));
+    }
+
+    #[tokio::test]
+    async fn neighbors_defaults_to_a_bounded_page() {
+        let state = test_state().await;
+        let kind = seed_kind(&state, "decision").await;
+        let hub = new_node(&state, kind, "hub", "", "", &[]).await;
+        let edge_type = state
+            .graph_service
+            .create_edge_type(&EdgeType {
+                id: 0,
+                name: "relates".to_string(),
+                description: "decision -> decision".to_string(),
+                resolves: false,
+                single_outgoing: false,
+                acyclic: false,
+                source_kinds: Some("decision".to_string()),
+                destination_kinds: Some("decision".to_string()),
+                updated_at: String::new(),
+            })
+            .await
+            .expect("edge type");
+        for index in 0..3 {
+            let spoke = new_node(&state, kind, &format!("spoke{index}"), "", "", &[]).await;
+            add_edge(
+                State(state.clone()),
+                Json(CreateEdgeParameters {
+                    source: NodeSelectorParameters::Id(hub.id),
+                    destination: NodeSelectorParameters::Id(spoke.id),
+                    edge_type_id: Some(edge_type.id),
+                    edge_type: None,
+                    properties: None,
+                }),
+            )
+            .await
+            .expect("add edge");
+        }
+
+        let page = list_neighbors(
+            State(state.clone()),
+            Path(hub.id),
+            Query(NeighborParameters {
+                direction: NeighborDirection::Outgoing,
+                limit: Some(2),
+                fields: Some("id,name".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("neighbors");
+        assert_eq!(page.data.total, 3);
+        assert_eq!(page.data.items.len(), 2);
+        assert_eq!(page.data.limit, 2);
+        assert!(page.data.items[0].node.get("content").is_none());
     }
 
     #[tokio::test]
@@ -1130,6 +1336,7 @@ mod tests {
                 properties: None,
                 limit: Some(2),
                 offset: Some(1),
+                ..Default::default()
             },
         )
         .await
@@ -1147,6 +1354,7 @@ mod tests {
                 properties: None,
                 limit: Some(10_000),
                 offset: None,
+                ..Default::default()
             },
         )
         .await
@@ -1160,11 +1368,12 @@ mod tests {
         let error = search_handler(
             &state,
             SearchParameters {
-                q: Some("   ".to_string()),
+                q: Some(" ".to_string()),
                 tags: None,
                 properties: None,
                 limit: None,
                 offset: None,
+                ..Default::default()
             },
         )
         .await
@@ -1348,7 +1557,7 @@ mod tests {
     #[test]
     fn query_and_import_reject_unknown_keys() {
         for body in [
-            r#"{"where":{"kind":"task","scope":"active"}}"#,
+            r#"{"where":{"kind":"task","scopes":"active"}}"#,
             r#"{"where":{"kind":"task","within_id":1}}"#,
             r#"{"where":{"kind":"task","not_has_edge":{"edge_type":"implements","side":"in"}}}"#,
             r#"{"where":{"kind":"task"},"bogus":1}"#,
@@ -1363,6 +1572,13 @@ mod tests {
                 r#"{"where":{"kind":"task","not_has_edge":{"edge_type":"implements","direction":"in"}}}"#
             )
             .is_ok()
+        );
+        assert!(
+            serde_json::from_str::<QueryParameters>(
+                r#"{"where":{"kind":"task","q":"retry","mode":"any","scope":"active"}}"#
+            )
+            .is_ok(),
+            "q, mode and scope are query keys"
         );
 
         assert!(
@@ -1501,12 +1717,13 @@ mod tests {
                 properties: None,
                 limit: None,
                 offset: None,
+                ..Default::default()
             }),
         )
         .await
         .expect("search");
         assert_eq!(
-            found.data.items[0].node.properties,
+            found.data.items[0].node["properties"],
             serde_json::json!({"status": "verified"})
         );
     }
@@ -1576,12 +1793,13 @@ mod tests {
                 properties: Some(r#"{"status":"draft"}"#.to_string()),
                 limit: None,
                 offset: None,
+                ..Default::default()
             }),
         )
         .await
         .expect("filtered search");
         assert_eq!(found.data.items.len(), 1);
-        assert_eq!(found.data.items[0].node.name, "draft");
+        assert_eq!(found.data.items[0].node["name"], "draft");
 
         let error = list_nodes(
             State(state.clone()),
@@ -1650,13 +1868,14 @@ mod tests {
             Query(NeighborParameters {
                 direction: NeighborDirection::Outgoing,
                 edge_type: Some("relates".to_string()),
+                ..Default::default()
             }),
         )
         .await
         .expect("neighbors");
-        assert_eq!(neighbors.items.len(), 1);
+        assert_eq!(neighbors.data.items.len(), 1);
         assert_eq!(
-            neighbors.items[0].edge.properties,
+            neighbors.data.items[0].edge.properties,
             serde_json::json!({"weight": 2})
         );
     }
@@ -1715,12 +1934,13 @@ mod tests {
             Query(NeighborParameters {
                 direction: NeighborDirection::Outgoing,
                 edge_type: Some("relates".to_string()),
+                ..Default::default()
             }),
         )
         .await
         .expect("neighbors");
         assert_eq!(
-            neighbors.items[0].edge.properties,
+            neighbors.data.items[0].edge.properties,
             serde_json::json!({"weight": 3})
         );
 
