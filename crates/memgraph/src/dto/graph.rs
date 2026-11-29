@@ -4,13 +4,13 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::model::{
-    Edge as EdgeModel, EdgeCondition, EdgeFilter, EdgeRecord, EdgeSetReport,
-    EdgeType as EdgeTypeModel, ExpandEdge, GraphExport, ImportConflict, ImportDraft, ImportEdge,
-    ImportNode, ImportRef, ImportReport, ImportStatus, Neighbor as NeighborModel,
-    NeighborDirection as NeighborDirectionModel, Node as NodeModel, NodeFilter,
-    NodeKind as NodeKindModel, NodeKindProperty, NodePatch, NodeSelector, PackDraft, PackEdgeType,
-    PackNodeKind, PackReport, QueryDirection, QueryOrder, QueryPage, QueryRequest, QuerySelect,
-    ReachFilter, RelationDirection as RelationDirectionModel, SearchFilter,
+    BackfillReport, Edge as EdgeModel, EdgeCondition, EdgeFilter, EdgeRecord, EdgeSetReport,
+    EdgeType as EdgeTypeModel, EmbeddingCoverage, ExpandEdge, GraphExport, ImportConflict,
+    ImportDraft, ImportEdge, ImportNode, ImportRef, ImportReport, ImportStatus,
+    Neighbor as NeighborModel, NeighborDirection as NeighborDirectionModel, Node as NodeModel,
+    NodeFilter, NodeKind as NodeKindModel, NodeKindProperty, NodePatch, NodeSelector, PackDraft,
+    PackEdgeType, PackNodeKind, PackReport, QueryDirection, QueryOrder, QueryPage, QueryRequest,
+    QuerySelect, ReachFilter, RelationDirection as RelationDirectionModel, SearchFilter,
     SearchMode as SearchModeModel, SearchScope as SearchScopeModel, SortDirection,
 };
 
@@ -1134,6 +1134,7 @@ impl<'a> From<&'a QueryRequest> for SearchFilter {
             scope: request.scope,
             tags: request.tags.clone(),
             properties: request.properties.clone(),
+            vector: None,
         }
     }
 }
@@ -1145,6 +1146,7 @@ pub enum SearchModeParameters {
     All,
     Any,
     Phrase,
+    Vector,
 }
 
 impl From<SearchModeParameters> for SearchModeModel {
@@ -1153,6 +1155,7 @@ impl From<SearchModeParameters> for SearchModeModel {
             SearchModeParameters::All => SearchModeModel::All,
             SearchModeParameters::Any => SearchModeModel::Any,
             SearchModeParameters::Phrase => SearchModeModel::Phrase,
+            SearchModeParameters::Vector => SearchModeModel::Vector,
         }
     }
 }
@@ -1199,6 +1202,7 @@ impl SearchParameters {
             scope: self.scope.map(Into::into).unwrap_or(SearchScopeModel::All),
             tags: self.tag_list(),
             properties: self.property_filter()?,
+            vector: None,
         })
     }
 
@@ -1258,6 +1262,12 @@ pub struct SearchResponse {
     pub total: i64,
     pub limit: i64,
     pub offset: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub degraded: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1458,7 +1468,9 @@ pub struct QueryWhereParameters {
                    scope, tags, properties, has_edge, not_has_edge and within/via/descend/\
                    direction; select=edges supports edge_type, source, destination and since. \
                    q is full text: terms of four or more characters also match as prefixes, \
-                   multi-term q is ANDed unless mode=any, and a quoted run is a phrase. A node \
+                   multi-term q is ANDed unless mode=any, a quoted run is a phrase, and \
+                   mode=vector uses only the embedding index; with [embedding] configured q is \
+                   also embedded and the vector ranking is fused with the text rankings. A node \
                    query with q and no order sorts by relevance. since accepts YYYY-MM-DD or an \
                    RFC 3339 timestamp. Unknown keys are rejected. \
                    within seeds at the node itself plus its immediate neighbours (only the ones \
@@ -1496,6 +1508,7 @@ impl From<QueryParameters> for QueryRequest {
             text: filter.q,
             text_mode: filter.mode.unwrap_or_default().into(),
             fts_expression: None,
+            vector: None,
             tags: filter.tags,
             properties: filter.properties.unwrap_or_default(),
             has_edge: filter.has_edge.map(Into::into),
@@ -1545,6 +1558,8 @@ pub struct QueryResponse {
     pub total: i64,
     pub limit: i64,
     pub offset: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub degraded: bool,
 }
 
 impl From<QueryPage> for QueryResponse {
@@ -1554,6 +1569,71 @@ impl From<QueryPage> for QueryResponse {
             total: page.total,
             limit: page.limit,
             offset: page.offset,
+            degraded: page.degraded,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(
+    description = "Recompute stored embeddings. Without force only nodes that have no \
+                   vector for the model are embedded; force re-embeds every node. limit \
+                   caps how many nodes one call handles; remaining reports what is left."
+)]
+pub struct BackfillParameters {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BackfillReportResponse {
+    pub model: String,
+    pub embedded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub remaining: i64,
+}
+
+impl From<BackfillReport> for BackfillReportResponse {
+    fn from(report: BackfillReport) -> Self {
+        Self {
+            model: report.model,
+            embedded: report.embedded,
+            skipped: report.skipped,
+            failed: report.failed,
+            remaining: report.remaining,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(
+    description = "How much of the graph has a vector for the configured model. \
+                   missing counts nodes without a vector; dimensions is the stored \
+                   vector size, or null before the first embedding."
+)]
+pub struct EmbeddingCoverageResponse {
+    pub enabled: bool,
+    pub model: Option<String>,
+    pub nodes: i64,
+    pub embedded: i64,
+    pub missing: i64,
+    pub dimensions: Option<i64>,
+}
+
+impl From<EmbeddingCoverage> for EmbeddingCoverageResponse {
+    fn from(coverage: EmbeddingCoverage) -> Self {
+        Self {
+            enabled: coverage.enabled,
+            model: coverage.model,
+            nodes: coverage.nodes,
+            embedded: coverage.embedded,
+            missing: coverage.missing,
+            dimensions: coverage.dimensions,
         }
     }
 }

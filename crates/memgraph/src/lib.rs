@@ -1,6 +1,7 @@
 pub mod config;
 pub mod database;
 pub mod dto;
+pub mod embedding;
 pub mod handler;
 pub mod model;
 pub mod repository;

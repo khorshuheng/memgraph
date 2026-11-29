@@ -1,8 +1,12 @@
 use std::sync::Arc;
 
 use crate::{
-    config::AppConfig, database, repository::graph::SqliteGraphRepository,
-    service::graph::GraphService, service::health::HealthService,
+    config::AppConfig,
+    database,
+    embedding::{EmbeddingRuntime, HttpEmbeddingClient},
+    repository::graph::SqliteGraphRepository,
+    service::graph::GraphService,
+    service::health::HealthService,
 };
 
 #[derive(Clone)]
@@ -20,7 +24,19 @@ impl AppState {
             .await
             .expect("failed to migrate database");
         let graph_repository = Arc::new(SqliteGraphRepository::new(pool));
-        let graph_service = GraphService::new(graph_repository.clone(), app_config.paging.clone());
+        let embedding = if app_config.embedding.enabled {
+            let client = HttpEmbeddingClient::new(&app_config.embedding)
+                .expect("failed to build the embedding client");
+            Some(EmbeddingRuntime::new(
+                graph_repository.clone(),
+                Arc::new(client),
+                app_config.embedding.clone(),
+            ))
+        } else {
+            None
+        };
+        let graph_service = GraphService::new(graph_repository.clone(), app_config.paging.clone())
+            .with_embedding(embedding);
         let health_service = HealthService::new(graph_repository);
         Self {
             graph_service,

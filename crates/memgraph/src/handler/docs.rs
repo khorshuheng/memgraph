@@ -162,7 +162,7 @@ pub const ENDPOINTS: &[EndpointDoc] = &[
     EndpointDoc {
         method: "GET",
         path: "/api/search",
-        description: "Full-text search over names, descriptions and content. q is tokenised and ANDed by default (mode=any widens, mode=phrase matches the whole q as a phrase, a quoted run inside q is a phrase); terms of four or more characters also match as prefixes, and a porter-stemmed index is fused with the exact one. kind, scope, tags and properties filter; fields projects each node; snippet adds a marked excerpt; score is reciprocal-rank fusion (higher is better).",
+        description: "Full-text and vector search over names, descriptions and content. q is tokenised and ANDed by default (mode=any widens, mode=phrase matches the whole q as a phrase, a quoted run inside q is a phrase, mode=vector uses only the embedding index); terms of four or more characters also match as prefixes, a porter-stemmed index is fused with the exact one, and when [embedding] is configured q is also embedded and the vector ranking is fused in the same way. kind, scope, tags and properties filter; fields projects each node; snippet adds a marked excerpt; score is reciprocal-rank fusion (higher is better) and degraded:true means the vector list was skipped because the embedding endpoint failed.",
         example: "curl '$BASE/api/search?q=retry%20safety&kind=task&scope=active&fields=id,kind,name&snippet=true&limit=10'",
     },
     EndpointDoc {
@@ -170,6 +170,18 @@ pub const ENDPOINTS: &[EndpointDoc] = &[
         path: "/api/query",
         description: "Read-only JSON query over nodes or edges: structural predicates (nested has_edge), within/via/descend with direction, full-text q with mode, scope, since, ordering, paging, field projection, and inline edge expansion whose and clause is reported per edge as matches (absent when no and is given; it never filters). A node query with q and no order sorts by relevance.",
         example: "curl -X POST $BASE/api/query -H 'content-type: application/json' -d '{\"select\":\"nodes\",\"where\":{\"kind\":\"task\",\"q\":\"retry safety\",\"scope\":\"active\",\"not_has_edge\":{\"edge_type\":\"implements\",\"direction\":\"in\"}},\"fields\":[\"id\",\"kind\",\"name\"],\"limit\":10}'",
+    },
+    EndpointDoc {
+        method: "GET",
+        path: "/api/embeddings",
+        description: "Embedding coverage for the configured model: nodes, embedded, missing and dimensions.",
+        example: "curl $BASE/api/embeddings",
+    },
+    EndpointDoc {
+        method: "POST",
+        path: "/api/embeddings/backfill",
+        description: "Embed nodes that have no vector for the model (force re-embeds every node); one call handles at most limit nodes and reports what remains.",
+        example: "curl -X POST $BASE/api/embeddings/backfill -H 'content-type: application/json' -d '{\"force\":false,\"limit\":500}'",
     },
     EndpointDoc {
         method: "GET",

@@ -111,6 +111,13 @@ pub enum SearchMode {
     All,
     Any,
     Phrase,
+    Vector,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorQuery {
+    pub model: String,
+    pub vector: Vec<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +128,7 @@ pub struct SearchFilter {
     pub scope: SearchScope,
     pub tags: Vec<String>,
     pub properties: serde_json::Map<String, serde_json::Value>,
+    pub vector: Option<VectorQuery>,
 }
 
 impl Default for SearchFilter {
@@ -132,6 +140,7 @@ impl Default for SearchFilter {
             scope: SearchScope::All,
             tags: Vec::new(),
             properties: serde_json::Map::new(),
+            vector: None,
         }
     }
 }
@@ -195,6 +204,33 @@ pub struct Neighbor {
     pub edge_version: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct StoredEmbedding {
+    pub node_id: i64,
+    pub dimensions: i64,
+    pub vector: Vec<u8>,
+    pub source_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbeddingCoverage {
+    pub enabled: bool,
+    pub model: Option<String>,
+    pub nodes: i64,
+    pub embedded: i64,
+    pub missing: i64,
+    pub dimensions: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillReport {
+    pub model: String,
+    pub embedded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub remaining: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NeighborPage {
     pub items: Vec<Neighbor>,
@@ -217,6 +253,7 @@ pub struct SearchPage {
     pub total: i64,
     pub limit: i64,
     pub offset: i64,
+    pub degraded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
@@ -371,6 +408,7 @@ pub struct QueryRequest {
     pub text: Option<String>,
     pub text_mode: SearchMode,
     pub fts_expression: Option<String>,
+    pub vector: Option<VectorQuery>,
     pub tags: Vec<String>,
     pub properties: serde_json::Map<String, serde_json::Value>,
     pub has_edge: Option<EdgeCondition>,
@@ -413,6 +451,7 @@ pub struct QueryPage {
     pub total: i64,
     pub limit: i64,
     pub offset: i64,
+    pub degraded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

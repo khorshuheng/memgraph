@@ -18,6 +18,15 @@ max_connections = 5
 [paging]
 default_limit = 20
 max_limit = 100
+
+[embedding]
+enabled = false
+base_url = "http://127.0.0.1:11434/v1"
+model = "nomic-embed-text"
+api_key = ""
+batch_size = 16
+timeout_secs = 20
+max_chars = 8000
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -53,11 +62,89 @@ impl Default for PagingConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct EmbeddingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_embedding_batch_size")]
+    pub batch_size: usize,
+    #[serde(default = "default_embedding_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_embedding_max_chars")]
+    pub max_chars: usize,
+}
+
+fn default_embedding_batch_size() -> usize {
+    16
+}
+
+fn default_embedding_timeout() -> u64 {
+    20
+}
+
+fn default_embedding_max_chars() -> usize {
+    8000
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            model: "nomic-embed-text".to_string(),
+            api_key: String::new(),
+            batch_size: default_embedding_batch_size(),
+            timeout_secs: default_embedding_timeout(),
+            max_chars: default_embedding_max_chars(),
+        }
+    }
+}
+
+impl EmbeddingConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.base_url.trim().is_empty() {
+            return Err(
+                "embedding.base_url must be set when embedding.enabled is true".to_string(),
+            );
+        }
+        if !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://")) {
+            return Err(format!(
+                "embedding.base_url must start with http:// or https://, got '{}'",
+                self.base_url
+            ));
+        }
+        if self.model.trim().is_empty() {
+            return Err("embedding.model must be set when embedding.enabled is true".to_string());
+        }
+        if self.batch_size == 0 {
+            return Err("embedding.batch_size must be at least 1".to_string());
+        }
+        if self.timeout_secs == 0 {
+            return Err("embedding.timeout_secs must be at least 1".to_string());
+        }
+        if self.max_chars < 64 {
+            return Err("embedding.max_chars must be at least 64".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AppConfig {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub paging: PagingConfig,
+    #[serde(default)]
+    pub embedding: EmbeddingConfig,
 }
 
 impl AppConfig {
@@ -80,7 +167,9 @@ impl AppConfig {
         } else {
             builder
         };
-        builder.build()?.try_deserialize()
+        let config: Self = builder.build()?.try_deserialize()?;
+        config.embedding.validate().map_err(ConfigError::Message)?;
+        Ok(config)
     }
 }
 

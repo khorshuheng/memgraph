@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use sqlx::sqlite::Sqlite;
 use sqlx::{FromRow, QueryBuilder, Row, SqliteConnection, SqlitePool};
 
+use crate::embedding::{MAX_EMBEDDING_ROWS, decode_vector, dot};
 use crate::model::{
     Edge, EdgeCondition, EdgeFilter, EdgeRecord, EdgeSetReport, EdgeType, EdgeTypeUsage,
     ExpandEdge, ExpandedEdge, GraphExport, GraphExportEdge, GraphExportNode, ImportConflict,
@@ -12,7 +13,8 @@ use crate::model::{
     NodeKindProperty, NodePatch, NodeRef, PackDraft, PackEdgeType, PackItem, PackNodeKind,
     PackProperty, PackReport, PackStatus, PendingEdge, PendingNode, PropertyType, QueryDirection,
     QueryRequest, ReachFilter, RelationDirection, SearchFilter, SearchHit, SearchPage, SearchScope,
-    SortDirection, TagUsage, encode_kind_list, split_kind_list, validate_declared_properties,
+    SortDirection, StoredEmbedding, TagUsage, encode_kind_list, split_kind_list,
+    validate_declared_properties,
 };
 
 use super::error::RepositoryError;
@@ -263,6 +265,37 @@ pub trait GraphRepository: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<SearchPage, RepositoryError>;
+
+    async fn node_embedding(
+        &self,
+        node_id: i64,
+        model: &str,
+    ) -> Result<Option<StoredEmbedding>, RepositoryError>;
+    async fn upsert_node_embedding(
+        &self,
+        node_id: i64,
+        model: &str,
+        dimensions: i64,
+        vector: &[u8],
+        source_hash: &str,
+    ) -> Result<(), RepositoryError>;
+    async fn node_count(&self) -> Result<i64, RepositoryError>;
+    async fn embedding_dimensions(&self, model: &str) -> Result<Option<i64>, RepositoryError>;
+    async fn embedding_coverage(
+        &self,
+        model: &str,
+    ) -> Result<(i64, i64, Option<i64>), RepositoryError>;
+    async fn nodes_missing_embedding(
+        &self,
+        model: &str,
+        force: bool,
+        limit: i64,
+    ) -> Result<Vec<Node>, RepositoryError>;
+    async fn nodes_missing_embedding_count(
+        &self,
+        model: &str,
+        force: bool,
+    ) -> Result<i64, RepositoryError>;
 
     async fn kind_usage(&self) -> Result<Vec<KindUsage>, RepositoryError>;
     async fn edge_type_usage(&self) -> Result<Vec<EdgeTypeUsage>, RepositoryError>;
@@ -1253,12 +1286,39 @@ impl GraphRepository for SqliteGraphRepository {
         offset: i64,
     ) -> Result<SearchPage, RepositoryError> {
         let mut transaction = self.pool.begin().await?;
+        let ranks = match &filter.vector {
+            Some(vector) => Some(
+                rank_embeddings(
+                    &mut transaction,
+                    &vector.model,
+                    &vector.vector,
+                    vector_depth(limit),
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let ranking = Ranking {
+            fts: fts_expression,
+            vector: ranks.as_deref(),
+        };
+        if ranking.is_empty() && filter.vector.is_some() {
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                total: 0,
+                limit,
+                offset,
+                degraded: false,
+            });
+        }
+
         let total = {
             let mut builder = QueryBuilder::new("");
-            if let Some(expression) = fts_expression {
-                push_fts_ctes(&mut builder, expression, false);
-            }
-            builder.push(search_count_sql(fts_expression.is_some()));
+            push_ranking_ctes(&mut builder, &ranking, false);
+            builder.push(search_count_sql(
+                ranking.fts.is_some(),
+                ranking.vector.is_some(),
+            ));
             push_search_conditions(&mut builder, filter);
             builder
                 .build_query_scalar::<i64>()
@@ -1268,15 +1328,13 @@ impl GraphRepository for SqliteGraphRepository {
 
         let rows = {
             let mut builder = QueryBuilder::new("");
-            if let Some(expression) = fts_expression {
-                push_fts_ctes(&mut builder, expression, true);
-            }
-            builder.push(search_page_sql(fts_expression.is_some()));
+            push_ranking_ctes(&mut builder, &ranking, true);
+            builder.push(search_page_sql(&ranking));
             push_search_conditions(&mut builder, filter);
-            builder.push(if fts_expression.is_some() {
-                " ORDER BY score DESC, n.id LIMIT "
-            } else {
+            builder.push(if ranking.is_empty() {
                 " ORDER BY n.updated_at DESC, n.id DESC LIMIT "
+            } else {
+                " ORDER BY score DESC, n.id LIMIT "
             });
             builder.push_bind(limit);
             builder.push(" OFFSET ");
@@ -1310,7 +1368,113 @@ impl GraphRepository for SqliteGraphRepository {
             total,
             limit,
             offset,
+            degraded: false,
         })
+    }
+
+    async fn node_embedding(
+        &self,
+        node_id: i64,
+        model: &str,
+    ) -> Result<Option<StoredEmbedding>, RepositoryError> {
+        let row = sqlx::query_as::<_, StoredEmbedding>(
+            "SELECT node_id, dimensions, vector, source_hash FROM node_embedding \
+             WHERE node_id = ? AND model = ?",
+        )
+        .bind(node_id)
+        .bind(model)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    async fn upsert_node_embedding(
+        &self,
+        node_id: i64,
+        model: &str,
+        dimensions: i64,
+        vector: &[u8],
+        source_hash: &str,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "INSERT INTO node_embedding (node_id, model, dimensions, vector, source_hash) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(node_id, model) DO UPDATE SET dimensions = excluded.dimensions, \
+               vector = excluded.vector, source_hash = excluded.source_hash, \
+               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        )
+        .bind(node_id)
+        .bind(model)
+        .bind(dimensions)
+        .bind(vector.to_vec())
+        .bind(source_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn node_count(&self) -> Result<i64, RepositoryError> {
+        let count = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM node")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
+    async fn embedding_dimensions(&self, model: &str) -> Result<Option<i64>, RepositoryError> {
+        let dimensions = sqlx::query_scalar::<_, i64>(
+            "SELECT dimensions FROM node_embedding WHERE model = ? LIMIT 1",
+        )
+        .bind(model)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(dimensions)
+    }
+
+    async fn embedding_coverage(
+        &self,
+        model: &str,
+    ) -> Result<(i64, i64, Option<i64>), RepositoryError> {
+        let nodes = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM node")
+            .fetch_one(&self.pool)
+            .await?;
+        let embedded =
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM node_embedding WHERE model = ?")
+                .bind(model)
+                .fetch_one(&self.pool)
+                .await?;
+        let dimensions = self.embedding_dimensions(model).await?;
+        Ok((nodes, embedded, dimensions))
+    }
+
+    async fn nodes_missing_embedding(
+        &self,
+        model: &str,
+        force: bool,
+        limit: i64,
+    ) -> Result<Vec<Node>, RepositoryError> {
+        let mut builder = QueryBuilder::new(format!("SELECT {NODE_COLUMNS} FROM node n"));
+        push_missing_embedding_condition(&mut builder, model, force);
+        builder.push(" ORDER BY n.id LIMIT ");
+        builder.push_bind(limit);
+        let nodes = builder
+            .build_query_as::<Node>()
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(nodes)
+    }
+
+    async fn nodes_missing_embedding_count(
+        &self,
+        model: &str,
+        force: bool,
+    ) -> Result<i64, RepositoryError> {
+        let mut builder = QueryBuilder::new("SELECT count(*) FROM node n");
+        push_missing_embedding_condition(&mut builder, model, force);
+        let count = builder
+            .build_query_scalar::<i64>()
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
     }
 
     async fn kind_usage(&self) -> Result<Vec<KindUsage>, RepositoryError> {
@@ -2646,14 +2810,26 @@ async fn graph_export_items(
     Ok(GraphExport { nodes, edges })
 }
 
-fn push_node_query_conditions(builder: &mut QueryBuilder<Sqlite>, query: &QueryRequest) {
+fn push_node_query_conditions(
+    builder: &mut QueryBuilder<Sqlite>,
+    query: &QueryRequest,
+    ranking: &Ranking,
+) {
     if query.reach.within.is_some() {
         builder.push(" AND n.id IN (SELECT id FROM reach)");
     }
-    if query.fts_expression.is_some() {
-        builder.push(
-            " AND n.id IN (SELECT id FROM exact_matches UNION SELECT id FROM stemmed_matches)",
-        );
+    if !ranking.is_empty() {
+        let mut lists: Vec<&str> = Vec::new();
+        if ranking.fts.is_some() {
+            lists.push("SELECT id FROM exact_matches");
+            lists.push("SELECT id FROM stemmed_matches");
+        }
+        if ranking.vector.is_some() {
+            lists.push("SELECT id FROM vector_matches");
+        }
+        builder.push(" AND n.id IN (");
+        builder.push(lists.join(" UNION "));
+        builder.push(")");
     }
     builder.push(scope_clause(query.scope));
     if let Some(kind) = &query.kind {
@@ -2960,33 +3136,65 @@ async fn query_nodes_items(
     limit: i64,
     offset: i64,
 ) -> Result<(NodeQuerySnapshot, i64), RepositoryError> {
+    let ranks = match &query.vector {
+        Some(vector) => Some(
+            rank_embeddings(
+                connection,
+                &vector.model,
+                &vector.vector,
+                vector_depth(limit),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let ranking = Ranking {
+        fts: query.fts_expression.as_deref(),
+        vector: ranks.as_deref(),
+    };
+    if ranking.is_empty() && query.vector.is_some() {
+        return Ok((
+            NodeQuerySnapshot {
+                rows: Vec::new(),
+                tags: HashMap::new(),
+                properties: HashMap::new(),
+                expanded: Vec::new(),
+                dropped: HashMap::new(),
+            },
+            0,
+        ));
+    }
+
     let mut count = QueryBuilder::new("");
-    push_query_ctes(&mut count, query, false);
+    push_query_ctes(&mut count, query, &ranking, false);
     count.push("SELECT count(*) FROM node n JOIN node_kind k ON k.id = n.kind_id WHERE 1 = 1");
-    push_node_query_conditions(&mut count, query);
+    push_node_query_conditions(&mut count, query, &ranking);
     let total = count
         .build_query_scalar::<i64>()
         .fetch_one(&mut *connection)
         .await?;
 
     let mut page = QueryBuilder::new("");
-    push_query_ctes(&mut page, query, true);
+    push_query_ctes(&mut page, query, &ranking, true);
     page.push(
         "SELECT n.id, n.kind_id, k.name AS kind, n.name, n.description, n.content, \
          n.created_at, n.updated_at",
     );
-    if query.fts_expression.is_some() {
-        page.push(format!(", {} AS score", search_score_expression()));
+    if !ranking.is_empty() {
+        page.push(format!(", {} AS score", search_score_expression(&ranking)));
     }
     page.push(" FROM node n JOIN node_kind k ON k.id = n.kind_id");
-    if query.fts_expression.is_some() {
+    if ranking.fts.is_some() {
         page.push(
             " LEFT JOIN exact_matches ON exact_matches.id = n.id \
              LEFT JOIN stemmed_matches ON stemmed_matches.id = n.id",
         );
     }
+    if ranking.vector.is_some() {
+        page.push(" LEFT JOIN vector_matches ON vector_matches.id = n.id");
+    }
     page.push(" WHERE 1 = 1");
-    push_node_query_conditions(&mut page, query);
+    push_node_query_conditions(&mut page, query, &ranking);
     push_node_query_order(&mut page, &query.order);
     page.push(" LIMIT ");
     page.push_bind(limit);
@@ -3321,101 +3529,245 @@ async fn replace_edge_set_items(
 pub(crate) const MAX_EXPANDED_EDGES_PER_ROW: usize = 50;
 pub(crate) const MAX_EXPANDED_EDGES_PER_PAGE: usize = 1000;
 
+fn push_missing_embedding_condition(builder: &mut QueryBuilder<Sqlite>, model: &str, force: bool) {
+    if force {
+        return;
+    }
+    builder.push(
+        " WHERE NOT EXISTS (SELECT 1 FROM node_embedding e \
+         WHERE e.node_id = n.id AND e.model = ",
+    );
+    builder.push_bind(model.to_string());
+    builder.push(")");
+}
+
+fn vector_depth(limit: i64) -> usize {
+    ((limit.max(1) as usize) * 10).clamp(100, 500)
+}
+
+async fn rank_embeddings(
+    connection: &mut SqliteConnection,
+    model: &str,
+    query: &[f32],
+    depth: usize,
+) -> Result<Vec<(i64, i64)>, RepositoryError> {
+    let rows = sqlx::query_as::<_, StoredEmbedding>(
+        "SELECT node_id, dimensions, vector, source_hash FROM node_embedding \
+         WHERE model = ? LIMIT ?",
+    )
+    .bind(model)
+    .bind(MAX_EMBEDDING_ROWS + 1)
+    .fetch_all(&mut *connection)
+    .await?;
+    if rows.len() as i64 > MAX_EMBEDDING_ROWS {
+        return Err(RepositoryError::ContractViolation(format!(
+            "a brute-force vector scan covers at most {MAX_EMBEDDING_ROWS} nodes"
+        )));
+    }
+    let mut scored: Vec<(f32, i64)> = rows
+        .into_iter()
+        .filter(|row| row.dimensions as usize == query.len())
+        .map(|row| (dot(query, &decode_vector(&row.vector)), row.node_id))
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .partial_cmp(&left.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(left.1.cmp(&right.1))
+    });
+    scored.truncate(depth.max(1));
+    Ok(scored
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, node_id))| (node_id, index as i64 + 1))
+        .collect())
+}
+
 fn push_reach_cte(builder: &mut QueryBuilder<Sqlite>, reach: &ReachFilter) {
     builder.push("WITH RECURSIVE ");
     push_reach_cte_body(builder, reach);
     builder.push(" ");
 }
 
-fn push_fts_cte_body(builder: &mut QueryBuilder<Sqlite>, expression: &str, ranked: bool) {
-    for (index, (name, table)) in [
-        ("exact_matches", "node_fts"),
-        ("stemmed_matches", "node_fts_stemmed"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        if index > 0 {
+#[derive(Clone, Copy)]
+struct Ranking<'a> {
+    fts: Option<&'a str>,
+    vector: Option<&'a [(i64, i64)]>,
+}
+
+impl Ranking<'_> {
+    fn is_empty(&self) -> bool {
+        self.fts.is_none() && self.vector.is_none_or(|rows| rows.is_empty())
+    }
+}
+
+fn push_ranking_cte_body(builder: &mut QueryBuilder<Sqlite>, ranking: &Ranking, ranked: bool) {
+    if let Some(expression) = ranking.fts {
+        for (index, (name, table)) in [
+            ("exact_matches", "node_fts"),
+            ("stemmed_matches", "node_fts_stemmed"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if index > 0 {
+                builder.push(", ");
+            }
+            if ranked {
+                builder.push(format!(
+                    "{name}(id, ranking) AS (SELECT rowid, rank() OVER (ORDER BY bm25({table}, "
+                ));
+                builder.push_bind(RRF_NAME_WEIGHT);
+                builder.push(", ");
+                builder.push_bind(RRF_DESCRIPTION_WEIGHT);
+                builder.push(", ");
+                builder.push_bind(RRF_CONTENT_WEIGHT);
+                builder.push(format!(")) FROM {table} WHERE {table} MATCH "));
+            } else {
+                builder.push(format!(
+                    "{name}(id) AS (SELECT rowid FROM {table} WHERE {table} MATCH "
+                ));
+            }
+            builder.push_bind(expression.to_string());
+            builder.push(")");
+        }
+    }
+    if let Some(ranks) = ranking.vector.filter(|rows| !rows.is_empty()) {
+        if ranking.fts.is_some() {
             builder.push(", ");
         }
         if ranked {
-            builder.push(format!(
-                "{name}(id, ranking) AS (SELECT rowid, rank() OVER (ORDER BY bm25({table}, "
-            ));
-            builder.push_bind(RRF_NAME_WEIGHT);
-            builder.push(", ");
-            builder.push_bind(RRF_DESCRIPTION_WEIGHT);
-            builder.push(", ");
-            builder.push_bind(RRF_CONTENT_WEIGHT);
-            builder.push(format!(")) FROM {table} WHERE {table} MATCH "));
+            builder.push("vector_matches(id, ranking) AS (VALUES ");
+            for (index, (node_id, rank)) in ranks.iter().enumerate() {
+                if index > 0 {
+                    builder.push(", ");
+                }
+                builder.push("(");
+                builder.push_bind(*node_id);
+                builder.push(", ");
+                builder.push_bind(*rank);
+                builder.push(")");
+            }
         } else {
-            builder.push(format!(
-                "{name}(id) AS (SELECT rowid FROM {table} WHERE {table} MATCH "
-            ));
+            builder.push("vector_matches(id) AS (VALUES ");
+            for (index, (node_id, _)) in ranks.iter().enumerate() {
+                if index > 0 {
+                    builder.push(", ");
+                }
+                builder.push("(");
+                builder.push_bind(*node_id);
+                builder.push(")");
+            }
         }
-        builder.push_bind(expression.to_string());
         builder.push(")");
     }
 }
 
-fn push_fts_ctes(builder: &mut QueryBuilder<Sqlite>, expression: &str, ranked: bool) {
+fn push_ranking_ctes(builder: &mut QueryBuilder<Sqlite>, ranking: &Ranking, ranked: bool) {
+    if ranking.is_empty() {
+        return;
+    }
     builder.push("WITH ");
-    push_fts_cte_body(builder, expression, ranked);
+    push_ranking_cte_body(builder, ranking, ranked);
     builder.push(" ");
 }
 
-fn push_query_ctes(builder: &mut QueryBuilder<Sqlite>, query: &QueryRequest, ranked: bool) {
+fn push_query_ctes(
+    builder: &mut QueryBuilder<Sqlite>,
+    query: &QueryRequest,
+    ranking: &Ranking,
+    ranked: bool,
+) {
     let reach = query.reach.within.is_some();
-    let fts = query.fts_expression.as_deref();
-    if !reach && fts.is_none() {
+    if !reach && ranking.is_empty() {
         return;
     }
     builder.push("WITH RECURSIVE ");
     if reach {
         push_reach_cte_body(builder, &query.reach);
     }
-    if reach && fts.is_some() {
+    if reach && !ranking.is_empty() {
         builder.push(", ");
     }
-    if let Some(expression) = fts {
-        push_fts_cte_body(builder, expression, ranked);
-    }
+    push_ranking_cte_body(builder, ranking, ranked);
     builder.push(" ");
 }
 
-fn search_score_expression() -> String {
-    format!(
-        "coalesce(1.0 / ({RRF_K} + exact_matches.ranking), 0.0) + \
-         coalesce(1.0 / ({RRF_K} + stemmed_matches.ranking), 0.0)"
-    )
-}
-
-fn search_count_sql(has_fts: bool) -> String {
-    if has_fts {
-        "SELECT count(*) FROM node n JOIN node_kind k ON k.id = n.kind_id WHERE 1 = 1 \
-         AND n.id IN (SELECT id FROM exact_matches UNION SELECT id FROM stemmed_matches)"
-            .to_string()
-    } else {
-        "SELECT count(*) FROM node n JOIN node_kind k ON k.id = n.kind_id WHERE 1 = 1".to_string()
+fn search_score_expression(ranking: &Ranking) -> String {
+    let mut terms: Vec<String> = Vec::new();
+    if ranking.fts.is_some() {
+        terms.push(format!(
+            "coalesce(1.0 / ({RRF_K} + exact_matches.ranking), 0.0)"
+        ));
+        terms.push(format!(
+            "coalesce(1.0 / ({RRF_K} + stemmed_matches.ranking), 0.0)"
+        ));
     }
+    if ranking.vector.is_some() {
+        terms.push(format!(
+            "coalesce(1.0 / ({RRF_K} + vector_matches.ranking), 0.0)"
+        ));
+    }
+    terms.join(" + ")
 }
 
-fn search_page_sql(has_fts: bool) -> String {
+fn ranking_member_condition(ranking: &Ranking) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if ranking.fts.is_some() {
+        parts.push("exact_matches.id IS NOT NULL");
+        parts.push("stemmed_matches.id IS NOT NULL");
+    }
+    if ranking.vector.is_some() {
+        parts.push("vector_matches.id IS NOT NULL");
+    }
+    format!("({})", parts.join(" OR "))
+}
+
+fn search_count_sql(has_fts: bool, has_vector: bool) -> String {
+    let mut sql = String::from(
+        "SELECT count(*) FROM node n JOIN node_kind k ON k.id = n.kind_id WHERE 1 = 1",
+    );
+    let mut lists: Vec<&str> = Vec::new();
     if has_fts {
-        format!(
-            "SELECT {NODE_COLUMNS_QUALIFIED}, {} AS score FROM node n \
-             JOIN node_kind k ON k.id = n.kind_id \
-             LEFT JOIN exact_matches ON exact_matches.id = n.id \
-             LEFT JOIN stemmed_matches ON stemmed_matches.id = n.id WHERE 1 = 1 \
-             AND (exact_matches.id IS NOT NULL OR stemmed_matches.id IS NOT NULL)",
-            search_score_expression()
-        )
-    } else {
-        format!(
+        lists.push("SELECT id FROM exact_matches");
+        lists.push("SELECT id FROM stemmed_matches");
+    }
+    if has_vector {
+        lists.push("SELECT id FROM vector_matches");
+    }
+    if !lists.is_empty() {
+        sql.push_str(" AND n.id IN (");
+        sql.push_str(&lists.join(" UNION "));
+        sql.push(')');
+    }
+    sql
+}
+
+fn search_page_sql(ranking: &Ranking) -> String {
+    if ranking.is_empty() {
+        return format!(
             "SELECT {NODE_COLUMNS_QUALIFIED}, 0.0 AS score FROM node n \
              JOIN node_kind k ON k.id = n.kind_id WHERE 1 = 1"
-        )
+        );
     }
+    let mut sql = format!(
+        "SELECT {NODE_COLUMNS_QUALIFIED}, {} AS score FROM node n \
+         JOIN node_kind k ON k.id = n.kind_id",
+        search_score_expression(ranking)
+    );
+    if ranking.fts.is_some() {
+        sql.push_str(
+            " LEFT JOIN exact_matches ON exact_matches.id = n.id \
+             LEFT JOIN stemmed_matches ON stemmed_matches.id = n.id",
+        );
+    }
+    if ranking.vector.is_some() {
+        sql.push_str(" LEFT JOIN vector_matches ON vector_matches.id = n.id");
+    }
+    sql.push_str(" WHERE 1 = 1 AND ");
+    sql.push_str(&ranking_member_condition(ranking));
+    sql
 }
 
 fn push_search_conditions(builder: &mut QueryBuilder<Sqlite>, filter: &SearchFilter) {

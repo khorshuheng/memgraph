@@ -3,14 +3,15 @@ use std::sync::Arc;
 
 use crate::{
     config::PagingConfig,
+    embedding::{EmbeddingError, EmbeddingRuntime},
     model::{
-        Edge, EdgeCondition, EdgeFilter, EdgePage, EdgeSetReport, EdgeType, GraphExport,
-        ImportDraft, ImportEdge, ImportNode, ImportRef, ImportReport, NeighborDirection,
-        NeighborPage, Node, NodeFilter, NodeKind, NodeKindProperty, NodePage, NodePatch,
-        NodeSelector, NodeWithMetadata, PackDraft, PackEdgeType, PackNodeKind, PackProperty,
-        PackReport, PropertyType, QueryOrder, QueryPage, QueryRequest, QuerySelect, ReachFilter,
-        RelationDirection, SearchFilter, SearchMode, SearchPage, SearchScope, SortDirection,
-        TagUsage,
+        BackfillReport, Edge, EdgeCondition, EdgeFilter, EdgePage, EdgeSetReport, EdgeType,
+        EmbeddingCoverage, GraphExport, ImportDraft, ImportEdge, ImportNode, ImportRef,
+        ImportReport, NeighborDirection, NeighborPage, Node, NodeFilter, NodeKind,
+        NodeKindProperty, NodePage, NodePatch, NodeSelector, NodeWithMetadata, PackDraft,
+        PackEdgeType, PackNodeKind, PackProperty, PackReport, PropertyType, QueryOrder, QueryPage,
+        QueryRequest, QuerySelect, ReachFilter, RelationDirection, SearchFilter, SearchMode,
+        SearchPage, SearchScope, SortDirection, TagUsage, VectorQuery,
     },
     repository::graph::{GraphRepository, IdempotencyReservation},
 };
@@ -51,11 +52,21 @@ const FTS_PREFIX_MIN_LENGTH: usize = 4;
 pub struct GraphService {
     repository: Arc<dyn GraphRepository>,
     paging: PagingConfig,
+    embedding: Option<Arc<EmbeddingRuntime>>,
 }
 
 impl GraphService {
     pub fn new(repository: Arc<dyn GraphRepository>, paging: PagingConfig) -> Self {
-        Self { repository, paging }
+        Self {
+            repository,
+            paging,
+            embedding: None,
+        }
+    }
+
+    pub fn with_embedding(mut self, embedding: Option<Arc<EmbeddingRuntime>>) -> Self {
+        self.embedding = embedding;
+        self
     }
 
     pub async fn create_node_kind(&self, node_kind: &NodeKind) -> Result<NodeKind, ServiceError> {
@@ -258,14 +269,16 @@ impl GraphService {
             });
         }
 
-        self.repository
+        let report = self
+            .repository
             .import_graph(&ImportDraft {
                 on_conflict: draft.on_conflict,
                 nodes,
                 edges,
             })
-            .await
-            .map_err(Into::into)
+            .await?;
+        self.spawn_embedding(report.nodes.iter().map(|node| node.id).collect());
+        Ok(report)
     }
 
     pub async fn upsert_node(&self, node: &Node) -> Result<Node, ServiceError> {
@@ -331,10 +344,17 @@ impl GraphService {
             self.require_available_name(node.kind_id, name, node_id)
                 .await?;
         }
-        self.repository
+        let result = self
+            .repository
             .update_node(node_id, &normalized, expected_version)
-            .await
-            .map_err(Into::into)
+            .await?;
+        if normalized.name.is_some()
+            || normalized.description.is_some()
+            || normalized.content.is_some()
+        {
+            self.spawn_embedding(vec![node_id]);
+        }
+        Ok(result)
     }
 
     pub async fn delete_node(&self, id: i64) -> Result<(), ServiceError> {
@@ -725,8 +745,17 @@ impl GraphService {
                 "provide q or at least one tag".to_string(),
             ));
         }
-        let expression = text.and_then(|text| fts_expression(text, filter.mode));
-        if expression.is_none() && tags.is_empty() {
+        let vector_only = filter.mode == SearchMode::Vector;
+        if vector_only && text.is_none() {
+            return Err(ServiceError::UnprocessableEntity(
+                "mode=vector requires q".to_string(),
+            ));
+        }
+        let expression = match filter.mode {
+            SearchMode::Vector => None,
+            mode => text.and_then(|text| fts_expression(text, mode)),
+        };
+        if expression.is_none() && tags.is_empty() && !vector_only {
             return Err(ServiceError::UnprocessableEntity(
                 "q does not contain any searchable term".to_string(),
             ));
@@ -738,12 +767,50 @@ impl GraphService {
             .unwrap_or(self.paging.default_limit)
             .clamp(1, self.paging.max_limit);
         let offset = offset.unwrap_or(0).max(0);
+        let (vector, degraded) = self.query_vector(text, vector_only).await?;
         let mut effective = filter.clone();
         effective.tags = tags;
-        self.repository
+        effective.vector = vector;
+        let mut page = self
+            .repository
             .search_nodes(&effective, expression.as_deref(), snippet, limit, offset)
-            .await
-            .map_err(ServiceError::from)
+            .await?;
+        page.degraded = degraded;
+        Ok(page)
+    }
+
+    async fn query_vector(
+        &self,
+        text: Option<&str>,
+        required: bool,
+    ) -> Result<(Option<VectorQuery>, bool), ServiceError> {
+        let Some(runtime) = self.embedding.as_ref() else {
+            if required {
+                return Err(ServiceError::UnprocessableEntity(
+                    "mode=vector requires [embedding] to be configured".to_string(),
+                ));
+            }
+            return Ok((None, false));
+        };
+        let Some(text) = text else {
+            return Ok((None, false));
+        };
+        match runtime.embed_query(text).await {
+            Ok(vector) => Ok((
+                Some(VectorQuery {
+                    model: runtime.model().to_string(),
+                    vector,
+                }),
+                false,
+            )),
+            Err(error) => {
+                if required {
+                    return Err(embedding_error(error));
+                }
+                tracing::warn!(%error, "query embedding failed; answering with full-text only");
+                Ok((None, true))
+            }
+        }
     }
 
     pub async fn create_node(
@@ -770,6 +837,7 @@ impl GraphService {
             .repository
             .upsert_node_with_tags(&node, &tags, properties)
             .await?;
+        self.spawn_embedding(vec![created.id]);
         Ok((created, tags))
     }
 
@@ -1027,7 +1095,7 @@ impl GraphService {
             None => None,
         };
         if request.select == QuerySelect::Edges {
-            if request.fts_expression.is_some() {
+            if request.fts_expression.is_some() || request.text_mode == SearchMode::Vector {
                 return Err(ServiceError::UnprocessableEntity(
                     "q requires select=nodes".to_string(),
                 ));
@@ -1038,8 +1106,23 @@ impl GraphService {
                 ));
             }
         }
+        let vector_only = request.text_mode == SearchMode::Vector;
+        if vector_only {
+            request.fts_expression = None;
+        }
+        let text = request
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let (vector, degraded) = self.query_vector(text, vector_only).await?;
+        request.vector = vector;
         match request.select {
-            QuerySelect::Nodes => self.query_nodes(&request, limit, offset).await,
+            QuerySelect::Nodes => {
+                let mut page = self.query_nodes(&request, limit, offset).await?;
+                page.degraded = degraded;
+                Ok(page)
+            }
             QuerySelect::Edges => self.query_edges(&request, limit, offset).await,
         }
     }
@@ -1182,6 +1265,7 @@ impl GraphService {
             total,
             limit,
             offset,
+            degraded: false,
         })
     }
 
@@ -1252,6 +1336,7 @@ impl GraphService {
             total,
             limit,
             offset,
+            degraded: false,
         })
     }
 
@@ -1318,6 +1403,43 @@ impl GraphService {
             )));
         }
         Ok(())
+    }
+    fn spawn_embedding(&self, node_ids: Vec<i64>) {
+        if let Some(runtime) = self.embedding.as_ref() {
+            runtime.spawn(node_ids);
+        }
+    }
+
+    pub async fn embedding_coverage(&self) -> Result<EmbeddingCoverage, ServiceError> {
+        let Some(runtime) = self.embedding.as_ref() else {
+            let nodes = self.repository.node_count().await?;
+            return Ok(EmbeddingCoverage {
+                enabled: false,
+                model: None,
+                nodes,
+                embedded: 0,
+                missing: nodes,
+                dimensions: None,
+            });
+        };
+        runtime.coverage().await.map_err(embedding_error)
+    }
+
+    pub async fn backfill_embeddings(
+        &self,
+        model: Option<&str>,
+        force: bool,
+        limit: Option<i64>,
+    ) -> Result<BackfillReport, ServiceError> {
+        let Some(runtime) = self.embedding.as_ref() else {
+            return Err(ServiceError::UnprocessableEntity(
+                "embedding is not configured; set [embedding] in the config file".to_string(),
+            ));
+        };
+        runtime
+            .backfill(model, force, limit)
+            .await
+            .map_err(embedding_error)
     }
 }
 
@@ -1672,6 +1794,18 @@ fn normalize_import_ref(reference: &ImportRef) -> Result<ImportRef, ServiceError
     }
 }
 
+fn embedding_error(error: EmbeddingError) -> ServiceError {
+    match error {
+        EmbeddingError::NotConfigured => {
+            ServiceError::UnprocessableEntity("no embedding endpoint is configured".to_string())
+        }
+        EmbeddingError::TooManyRows
+        | EmbeddingError::UnsupportedModel(_)
+        | EmbeddingError::Shape(_) => ServiceError::UnprocessableEntity(error.to_string()),
+        other => ServiceError::Unavailable(other.to_string()),
+    }
+}
+
 fn normalize_tags(tags: &[String]) -> Result<Vec<String>, ServiceError> {
     let mut normalized: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1747,7 +1881,7 @@ fn fts_expression(text: &str, mode: SearchMode) -> Option<String> {
     }
     let operator = match mode {
         SearchMode::Any => " OR ",
-        SearchMode::All | SearchMode::Phrase => " AND ",
+        SearchMode::All | SearchMode::Phrase | SearchMode::Vector => " AND ",
     };
     Some(segments.join(operator))
 }
@@ -1762,6 +1896,8 @@ mod tests {
         },
         repository::graph::{MAX_EXPANDED_EDGES_PER_ROW, SqliteGraphRepository},
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use sqlx::SqlitePool;
 
     use super::*;
@@ -7948,5 +8084,378 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(scoped.total, 0);
+    }
+
+    struct MockEmbedder {
+        fail: AtomicBool,
+    }
+
+    impl MockEmbedder {
+        fn new(fail: bool) -> Self {
+            Self {
+                fail: AtomicBool::new(fail),
+            }
+        }
+    }
+
+    fn bag_vector(text: &str) -> Vec<f32> {
+        let mut vector = vec![0.0f32; 3];
+        for (index, word) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            vector[index] = text.matches(word).count() as f32;
+        }
+        if vector.iter().all(|value| *value == 0.0) {
+            vector[0] = 1.0;
+        }
+        vector
+    }
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for MockEmbedder {
+        async fn embed(
+            &self,
+            inputs: &[String],
+        ) -> Result<Vec<Vec<f32>>, crate::embedding::EmbeddingError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(crate::embedding::EmbeddingError::Request(
+                    "mock endpoint is down".to_string(),
+                ));
+            }
+            Ok(inputs.iter().map(|text| bag_vector(text)).collect())
+        }
+    }
+
+    fn mock_embedding_config() -> crate::config::EmbeddingConfig {
+        crate::config::EmbeddingConfig {
+            enabled: true,
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            model: "mock-model".to_string(),
+            api_key: String::new(),
+            batch_size: 2,
+            timeout_secs: 1,
+            max_chars: 8000,
+        }
+    }
+
+    async fn service_with_embedding(
+        fail: bool,
+    ) -> (GraphService, Arc<dyn GraphRepository>, Arc<MockEmbedder>) {
+        let config = crate::config::DatabaseConfig {
+            path: ":memory:".to_string(),
+            max_connections: 1,
+        };
+        let pool = create_sqlite_pool(&config)
+            .await
+            .expect("failed to create database connection pool");
+        migrate(&pool).await.expect("failed to migrate database");
+        let repository: Arc<dyn GraphRepository> = Arc::new(SqliteGraphRepository::new(pool));
+        crate::test_support::seed_vocabulary(&repository).await;
+        let mock = Arc::new(MockEmbedder::new(fail));
+        let client: Arc<dyn crate::embedding::EmbeddingClient> = mock.clone();
+        let runtime = crate::embedding::EmbeddingRuntime::new(
+            repository.clone(),
+            client,
+            mock_embedding_config(),
+        );
+        let service = GraphService::new(repository.clone(), crate::config::PagingConfig::default())
+            .with_embedding(Some(runtime));
+        (service, repository, mock)
+    }
+
+    async fn wait_for_embedding(
+        repository: &Arc<dyn GraphRepository>,
+        node_id: i64,
+    ) -> crate::model::StoredEmbedding {
+        for _ in 0..200 {
+            if let Some(stored) = repository
+                .node_embedding(node_id, "mock-model")
+                .await
+                .expect("read embedding")
+            {
+                return stored;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("node {node_id} was never embedded");
+    }
+
+    #[tokio::test]
+    async fn creating_a_node_embeds_it_in_the_background() {
+        let (service, repository, _mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&service).await;
+        let created = service
+            .create_node(&described_node(kind_id, "alpha beta", "alpha body"), &[])
+            .await
+            .unwrap()
+            .0;
+
+        let stored = wait_for_embedding(&repository, created.id).await;
+        assert_eq!(stored.dimensions, 3);
+        let mut expected = bag_vector("alpha beta\nalpha body");
+        crate::embedding::normalize_vector(&mut expected);
+        let decoded = crate::embedding::decode_vector(&stored.vector);
+        assert!((decoded[0] - expected[0]).abs() < 1e-6);
+        assert!((decoded[1] - expected[1]).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn updating_node_text_reembeds_it() {
+        let (service, repository, _mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&service).await;
+        let created = service
+            .create_node(&described_node(kind_id, "alpha", "first"), &[])
+            .await
+            .unwrap()
+            .0;
+        let before = wait_for_embedding(&repository, created.id).await;
+
+        service
+            .update_node(
+                created.id,
+                &NodePatch {
+                    description: Some("beta beta".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..200 {
+            let stored = repository
+                .node_embedding(created.id, "mock-model")
+                .await
+                .unwrap()
+                .expect("embedding");
+            if stored.source_hash != before.source_hash {
+                assert_ne!(stored.vector, before.vector);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the node was not re-embedded after the update");
+    }
+
+    #[tokio::test]
+    async fn vector_mode_ranks_by_similarity() {
+        let (service, _repository, _mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&service).await;
+        let closest = service
+            .create_node(&described_node(kind_id, "alpha alpha", "alpha"), &[])
+            .await
+            .unwrap()
+            .0;
+        let middle = service
+            .create_node(&described_node(kind_id, "alpha beta", "beta"), &[])
+            .await
+            .unwrap()
+            .0;
+        service
+            .create_node(&described_node(kind_id, "gamma", "gamma"), &[])
+            .await
+            .unwrap();
+        service
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+
+        let page = service
+            .search(
+                &SearchFilter {
+                    text: Some("alpha".to_string()),
+                    mode: SearchMode::Vector,
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total, 3);
+        assert!(!page.degraded);
+        assert_eq!(page.hits[0].node.id, closest.id);
+        assert_eq!(page.hits[1].node.id, middle.id);
+        assert!(page.hits[0].score >= page.hits[1].score);
+    }
+
+    #[tokio::test]
+    async fn vector_modes_return_nothing_before_anything_is_embedded() {
+        let (service, repository, _mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&service).await;
+        for name in ["alpha", "beta"] {
+            repository
+                .upsert_node_with_tags(&described_node(kind_id, name, ""), &[], None)
+                .await
+                .unwrap();
+        }
+
+        let vector_only = service
+            .search(
+                &SearchFilter {
+                    text: Some("alpha".to_string()),
+                    mode: SearchMode::Vector,
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(vector_only.total, 0);
+        assert!(vector_only.hits.is_empty());
+
+        let query = service
+            .query(&QueryRequest {
+                text: Some("alpha".to_string()),
+                text_mode: SearchMode::Vector,
+                fields: vec!["id".to_string()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(query.total, 0);
+    }
+
+    #[tokio::test]
+    async fn vector_mode_without_an_endpoint_is_refused() {
+        let service = service().await;
+        assert!(matches!(
+            service
+                .search(
+                    &SearchFilter {
+                        text: Some("alpha".to_string()),
+                        mode: SearchMode::Vector,
+                        ..Default::default()
+                    },
+                    false,
+                    None,
+                    None,
+                )
+                .await,
+            Err(ServiceError::UnprocessableEntity(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn search_degrades_to_full_text_when_the_endpoint_fails() {
+        let (service, _repository, _mock) = service_with_embedding(true).await;
+        let kind_id = seed_person(&service).await;
+        service
+            .create_node(&described_node(kind_id, "alpha beta", "body"), &[])
+            .await
+            .unwrap();
+
+        let page = service
+            .search(&search_args(Some("alpha"), &[]), false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert!(page.degraded);
+
+        let required = service
+            .search(
+                &SearchFilter {
+                    text: Some("alpha".to_string()),
+                    mode: SearchMode::Vector,
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(required, Err(ServiceError::Unavailable(_))));
+    }
+
+    #[tokio::test]
+    async fn backfill_embeds_missing_rows_and_reports_what_is_left() {
+        let (service, repository, _mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&service).await;
+        for name in ["alpha", "beta", "gamma"] {
+            repository
+                .upsert_node_with_tags(&described_node(kind_id, name, ""), &[], None)
+                .await
+                .unwrap();
+        }
+
+        let first = service
+            .backfill_embeddings(None, false, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(first.model, "mock-model");
+        assert_eq!(first.embedded, 1, "one call handles the cap only");
+        assert_eq!(first.remaining, 2);
+
+        let rest = service
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(rest.embedded, 2);
+        assert_eq!(rest.remaining, 0);
+
+        let again = service
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(again.embedded, 0);
+        assert_eq!(
+            again.skipped, 0,
+            "nothing is a candidate once every node has a vector"
+        );
+
+        let forced = service.backfill_embeddings(None, true, None).await.unwrap();
+        assert_eq!(forced.embedded, 3);
+    }
+
+    #[tokio::test]
+    async fn coverage_reports_missing_rows_and_dimensions() {
+        let (embedded, repository, _mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&embedded).await;
+        repository
+            .upsert_node_with_tags(&described_node(kind_id, "alpha", ""), &[], None)
+            .await
+            .unwrap();
+        repository
+            .upsert_node_with_tags(&described_node(kind_id, "beta", ""), &[], None)
+            .await
+            .unwrap();
+
+        let before = embedded.embedding_coverage().await.unwrap();
+        assert!(before.enabled);
+        assert_eq!(before.model.as_deref(), Some("mock-model"));
+        assert!(before.missing > 0);
+
+        embedded
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+        let after = embedded.embedding_coverage().await.unwrap();
+        assert_eq!(after.missing, 0);
+        assert_eq!(after.embedded, after.nodes);
+        assert_eq!(after.dimensions, Some(3));
+
+        let disabled = service().await.embedding_coverage().await.unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.embedded, 0);
+    }
+
+    #[tokio::test]
+    async fn backfill_refuses_another_model() {
+        let (service, _repository, _mock) = service_with_embedding(false).await;
+        assert!(matches!(
+            service
+                .backfill_embeddings(Some("other-model"), false, None)
+                .await,
+            Err(ServiceError::UnprocessableEntity(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn backfill_without_an_endpoint_is_refused() {
+        let service = service().await;
+        assert!(matches!(
+            service.backfill_embeddings(None, false, None).await,
+            Err(ServiceError::UnprocessableEntity(_))
+        ));
     }
 }

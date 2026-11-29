@@ -7,12 +7,13 @@ use axum::{
 use crate::{
     dto::{
         graph::{
-            ApplyPackParameters, CreateEdgeParameters, CreateEdgeTypeParameters,
-            CreateNodeKindParameters, CreateNodeParameters, DeleteEdgeParameters,
-            EdgeListParameters, EdgeListResponse, EdgeSetResponse, EdgeTypeResponse, FillNames,
-            GraphExportResponse, ImportParameters, ImportReportResponse, ListNodesParameters,
-            ListNodesResponse, NeighborListResponse, NeighborParameters, NeighborResponse,
-            NodeKindResponse, NodeResponse, PackReportResponse, QueryParameters, QueryResponse,
+            ApplyPackParameters, BackfillParameters, BackfillReportResponse, CreateEdgeParameters,
+            CreateEdgeTypeParameters, CreateNodeKindParameters, CreateNodeParameters,
+            DeleteEdgeParameters, EdgeListParameters, EdgeListResponse, EdgeSetResponse,
+            EdgeTypeResponse, EmbeddingCoverageResponse, FillNames, GraphExportResponse,
+            ImportParameters, ImportReportResponse, ListNodesParameters, ListNodesResponse,
+            NeighborListResponse, NeighborParameters, NeighborResponse, NodeKindResponse,
+            NodeResponse, PackReportResponse, QueryParameters, QueryResponse,
             ReplaceEdgeSetParameters, ReplaceTagsParameters, SearchHitResponse, SearchParameters,
             SearchResponse, TagUsageResponse, UpdateEdgeParameters, UpdateNodeParameters,
             VocabularyResponse,
@@ -796,6 +797,46 @@ pub async fn remove_edge(
 #[utoipa::path(
     tag = "Graph",
     get,
+    path = "/embeddings",
+    responses((status = 200, description = "Embedding coverage", body = ApiSuccess<EmbeddingCoverageResponse>))
+)]
+pub async fn embedding_coverage(
+    State(state): State<AppState>,
+) -> Result<ApiSuccess<EmbeddingCoverageResponse>, ApiError> {
+    let coverage = state.graph_service.embedding_coverage().await?;
+    Ok(ApiSuccess {
+        status: StatusCode::OK,
+        data: coverage.into(),
+    })
+}
+
+#[utoipa::path(
+    tag = "Graph",
+    post,
+    path = "/embeddings/backfill",
+    request_body = BackfillParameters,
+    responses(
+        (status = 200, description = "Nodes embedded by this run", body = ApiSuccess<BackfillReportResponse>),
+        (status = 422, description = "Embedding is not configured")
+    )
+)]
+pub async fn backfill_embeddings(
+    State(state): State<AppState>,
+    Json(params): Json<BackfillParameters>,
+) -> Result<ApiSuccess<BackfillReportResponse>, ApiError> {
+    let report = state
+        .graph_service
+        .backfill_embeddings(params.model.as_deref(), params.force, params.limit)
+        .await?;
+    Ok(ApiSuccess {
+        status: StatusCode::OK,
+        data: report.into(),
+    })
+}
+
+#[utoipa::path(
+    tag = "Graph",
+    get,
     path = "/search",
     params(SearchParameters),
     responses((status = 200, description = "Full-text and tag search", body = ApiSuccess<SearchResponse>))
@@ -851,6 +892,7 @@ pub async fn search(
             total: page.total,
             limit: page.limit,
             offset: page.offset,
+            degraded: page.degraded,
         },
     })
 }
@@ -936,6 +978,7 @@ mod tests {
                 max_connections: 1,
             },
             paging: PagingConfig::default(),
+            embedding: crate::config::EmbeddingConfig::default(),
         })
         .await
     }
@@ -1158,6 +1201,34 @@ mod tests {
         .await
         .expect("combined search");
         assert_eq!(combined.data.total, 2);
+    }
+
+    #[tokio::test]
+    async fn embeddings_are_reported_as_disabled_and_backfill_is_refused() {
+        let state = test_state().await;
+        let kind = seed_kind(&state, "decision").await;
+        new_node(&state, kind, "alpha", "body", "", &[]).await;
+
+        let coverage = embedding_coverage(State(state.clone()))
+            .await
+            .expect("coverage");
+        assert!(!coverage.data.enabled);
+        assert_eq!(coverage.data.model, None);
+        assert!(coverage.data.nodes >= 1);
+        assert_eq!(coverage.data.embedded, 0);
+        assert_eq!(coverage.data.dimensions, None);
+
+        let error = backfill_embeddings(
+            State(state.clone()),
+            Json(BackfillParameters {
+                model: None,
+                force: false,
+                limit: None,
+            }),
+        )
+        .await
+        .expect_err("backfill without an endpoint is refused");
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
