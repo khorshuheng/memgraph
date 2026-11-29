@@ -1577,9 +1577,10 @@ impl From<QueryPage> for QueryResponse {
 #[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 #[schema(
-    description = "Recompute stored embeddings. Without force only nodes that have no \
-                   vector for the model are embedded; force re-embeds every node. limit \
-                   caps how many nodes one call handles; remaining reports what is left."
+    description = "Recompute stored embeddings. Without force only nodes whose vector is \
+                   missing or stale (its text or the embedding settings changed) are \
+                   embedded; force re-embeds every node. limit caps how many nodes one \
+                   call handles; remaining reports how many stale nodes are left."
 )]
 pub struct BackfillParameters {
     #[serde(default)]

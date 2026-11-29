@@ -7,9 +7,9 @@ use sqlx::{FromRow, QueryBuilder, Row, SqliteConnection, SqlitePool};
 use crate::embedding::{MAX_EMBEDDING_ROWS, decode_vector, dot};
 use crate::model::{
     Edge, EdgeCondition, EdgeFilter, EdgeRecord, EdgeSetReport, EdgeType, EdgeTypeUsage,
-    ExpandEdge, ExpandedEdge, GraphExport, GraphExportEdge, GraphExportNode, ImportConflict,
-    ImportDraft, ImportEdgeResult, ImportNodeResult, ImportRef, ImportReport, ImportStatus,
-    IsolatedNode, KindUsage, Neighbor, NeighborDirection, Node, NodeFilter, NodeKind,
+    EmbeddingCandidate, ExpandEdge, ExpandedEdge, GraphExport, GraphExportEdge, GraphExportNode,
+    ImportConflict, ImportDraft, ImportEdgeResult, ImportNodeResult, ImportRef, ImportReport,
+    ImportStatus, IsolatedNode, KindUsage, Neighbor, NeighborDirection, Node, NodeFilter, NodeKind,
     NodeKindProperty, NodePatch, NodeRef, PackDraft, PackEdgeType, PackItem, PackNodeKind,
     PackProperty, PackReport, PackStatus, PendingEdge, PendingNode, PropertyType, QueryDirection,
     QueryRequest, ReachFilter, RelationDirection, SearchFilter, SearchHit, SearchPage, SearchScope,
@@ -285,17 +285,11 @@ pub trait GraphRepository: Send + Sync {
         &self,
         model: &str,
     ) -> Result<(i64, i64, Option<i64>), RepositoryError>;
-    async fn nodes_missing_embedding(
+    async fn embedding_candidates(
         &self,
         model: &str,
-        force: bool,
         limit: i64,
-    ) -> Result<Vec<Node>, RepositoryError>;
-    async fn nodes_missing_embedding_count(
-        &self,
-        model: &str,
-        force: bool,
-    ) -> Result<i64, RepositoryError>;
+    ) -> Result<Vec<EmbeddingCandidate>, RepositoryError>;
 
     async fn kind_usage(&self) -> Result<Vec<KindUsage>, RepositoryError>;
     async fn edge_type_usage(&self) -> Result<Vec<EdgeTypeUsage>, RepositoryError>;
@@ -1446,35 +1440,21 @@ impl GraphRepository for SqliteGraphRepository {
         Ok((nodes, embedded, dimensions))
     }
 
-    async fn nodes_missing_embedding(
+    async fn embedding_candidates(
         &self,
         model: &str,
-        force: bool,
         limit: i64,
-    ) -> Result<Vec<Node>, RepositoryError> {
-        let mut builder = QueryBuilder::new(format!("SELECT {NODE_COLUMNS} FROM node n"));
-        push_missing_embedding_condition(&mut builder, model, force);
-        builder.push(" ORDER BY n.id LIMIT ");
-        builder.push_bind(limit);
-        let nodes = builder
-            .build_query_as::<Node>()
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(nodes)
-    }
-
-    async fn nodes_missing_embedding_count(
-        &self,
-        model: &str,
-        force: bool,
-    ) -> Result<i64, RepositoryError> {
-        let mut builder = QueryBuilder::new("SELECT count(*) FROM node n");
-        push_missing_embedding_condition(&mut builder, model, force);
-        let count = builder
-            .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(count)
+    ) -> Result<Vec<EmbeddingCandidate>, RepositoryError> {
+        let rows = sqlx::query_as::<_, EmbeddingCandidate>(&format!(
+            "SELECT {NODE_COLUMNS_QUALIFIED}, e.source_hash AS source_hash FROM node n \
+             LEFT JOIN node_embedding e ON e.node_id = n.id AND e.model = ? \
+             ORDER BY n.id LIMIT ?"
+        ))
+        .bind(model)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     async fn kind_usage(&self) -> Result<Vec<KindUsage>, RepositoryError> {
@@ -3528,18 +3508,6 @@ async fn replace_edge_set_items(
 
 pub(crate) const MAX_EXPANDED_EDGES_PER_ROW: usize = 50;
 pub(crate) const MAX_EXPANDED_EDGES_PER_PAGE: usize = 1000;
-
-fn push_missing_embedding_condition(builder: &mut QueryBuilder<Sqlite>, model: &str, force: bool) {
-    if force {
-        return;
-    }
-    builder.push(
-        " WHERE NOT EXISTS (SELECT 1 FROM node_embedding e \
-         WHERE e.node_id = n.id AND e.model = ",
-    );
-    builder.push_bind(model.to_string());
-    builder.push(")");
-}
 
 fn vector_depth(limit: i64) -> usize {
     ((limit.max(1) as usize) * 10).clamp(100, 500)

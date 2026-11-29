@@ -204,6 +204,13 @@ pub struct Neighbor {
     pub edge_version: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct EmbeddingCandidate {
+    #[sqlx(flatten)]
+    pub node: Node,
+    pub source_hash: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 pub struct StoredEmbedding {
     pub node_id: i64,

@@ -8496,6 +8496,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backfill_reembeds_rows_whose_settings_changed() {
+        let (service, repository, _mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&service).await;
+        repository
+            .upsert_node_with_tags(&described_node(kind_id, "alpha", "desc"), &[], None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            service
+                .backfill_embeddings(None, false, None)
+                .await
+                .unwrap()
+                .embedded,
+            1
+        );
+        assert_eq!(
+            service
+                .backfill_embeddings(None, false, None)
+                .await
+                .unwrap()
+                .embedded,
+            0,
+            "an unchanged node is not re-embedded"
+        );
+
+        let changed = crate::config::EmbeddingConfig {
+            document_prefix: "changed: ".to_string(),
+            ..mock_embedding_config()
+        };
+        let second = GraphService::new(repository.clone(), crate::config::PagingConfig::default())
+            .with_embedding(Some(crate::embedding::EmbeddingRuntime::new(
+                repository.clone(),
+                Arc::new(MockEmbedder::new(false)),
+                changed,
+            )));
+        let report = second.backfill_embeddings(None, false, None).await.unwrap();
+        assert_eq!(
+            report.embedded, 1,
+            "a settings change makes existing rows stale, so backfill re-embeds them"
+        );
+        assert_eq!(report.remaining, 0);
+    }
+
+    #[tokio::test]
     async fn coverage_reports_missing_rows_and_dimensions() {
         let (embedded, repository, _mock) = service_with_embedding(false).await;
         let kind_id = seed_person(&embedded).await;

@@ -180,7 +180,7 @@ pub const ENDPOINTS: &[EndpointDoc] = &[
     EndpointDoc {
         method: "POST",
         path: "/api/embeddings/backfill",
-        description: "Embed nodes that have no vector for the model (force re-embeds every node); one call handles at most limit nodes and reports what remains.",
+        description: "Embed nodes whose vector is missing or stale, or every node with force; one call handles at most limit nodes and reports what remains.",
         example: "curl -X POST $BASE/api/embeddings/backfill -H 'content-type: application/json' -d '{\"force\":false,\"limit\":500}'",
     },
     EndpointDoc {

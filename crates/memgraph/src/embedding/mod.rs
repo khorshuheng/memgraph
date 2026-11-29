@@ -453,19 +453,30 @@ impl EmbeddingRuntime {
         let limit = limit
             .unwrap_or(MAX_BACKFILL_NODES)
             .clamp(1, MAX_BACKFILL_NODES);
-        let nodes = self
+        let candidates = self
             .repository
-            .nodes_missing_embedding(self.model(), force, limit)
+            .embedding_candidates(self.model(), MAX_EMBEDDING_ROWS)
             .await
             .map_err(|error| EmbeddingError::Store(error.to_string()))?;
-        let remaining = self
-            .repository
-            .nodes_missing_embedding_count(self.model(), force)
-            .await
-            .map_err(|error| EmbeddingError::Store(error.to_string()))?;
-        let ids: Vec<i64> = nodes.iter().map(|node| node.id).collect();
-        let mut report = self.embed_ids(&ids, force).await?;
-        report.remaining = (remaining - report.embedded as i64).max(0);
+        let mut stale: Vec<i64> = Vec::new();
+        for candidate in &candidates {
+            if force {
+                stale.push(candidate.node.id);
+                continue;
+            }
+            let text = document_text(
+                &candidate.node,
+                self.config.max_chars,
+                self.config.content_chars,
+                &self.config.document_prefix,
+            );
+            if candidate.source_hash.as_deref() != Some(source_hash(&text).as_str()) {
+                stale.push(candidate.node.id);
+            }
+        }
+        let selected: Vec<i64> = stale.iter().copied().take(limit as usize).collect();
+        let mut report = self.embed_ids(&selected, force).await?;
+        report.remaining = (stale.len() as i64 - report.embedded as i64).max(0);
         Ok(report)
     }
 
