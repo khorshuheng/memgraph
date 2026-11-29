@@ -150,20 +150,22 @@ impl EmbeddingClient for HttpEmbeddingClient {
     }
 }
 
-pub fn document_text(node: &Node, max_chars: usize, prefix: &str) -> String {
-    format!("{prefix}{}", embedding_text(node, max_chars))
+pub fn document_text(node: &Node, max_chars: usize, content_chars: usize, prefix: &str) -> String {
+    format!("{prefix}{}", embedding_text(node, max_chars, content_chars))
 }
 
-pub fn embedding_text(node: &Node, max_chars: usize) -> String {
-    let mut parts: Vec<&str> = Vec::with_capacity(3);
-    for part in [
-        node.name.as_str(),
-        node.description.as_str(),
-        node.content.as_str(),
-    ] {
+pub fn embedding_text(node: &Node, max_chars: usize, content_chars: usize) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    for part in [node.name.as_str(), node.description.as_str()] {
         let part = part.trim();
         if !part.is_empty() {
-            parts.push(part);
+            parts.push(part.to_string());
+        }
+    }
+    if content_chars > 0 {
+        let content: String = node.content.trim().chars().take(content_chars).collect();
+        if !content.is_empty() {
+            parts.push(content);
         }
     }
     parts.join("\n").chars().take(max_chars).collect()
@@ -354,7 +356,12 @@ impl EmbeddingRuntime {
                 report.skipped += 1;
                 continue;
             };
-            let text = document_text(&node, self.config.max_chars, &self.config.document_prefix);
+            let text = document_text(
+                &node,
+                self.config.max_chars,
+                self.config.content_chars,
+                &self.config.document_prefix,
+            );
             let hash = source_hash(&text);
             if !force {
                 let stored = self
@@ -510,26 +517,37 @@ mod tests {
             batch_size: 2,
             timeout_secs: 5,
             max_chars: 8000,
+            content_chars: 0,
             document_prefix: String::new(),
             query_prefix: String::new(),
         }
     }
 
     #[test]
-    fn embedding_text_joins_only_the_parts_that_exist() {
+    fn embedding_text_uses_the_dense_parts_and_opts_into_content() {
         assert_eq!(
-            embedding_text(&node("name", "", "body"), 100),
-            "name\nbody".to_string()
+            embedding_text(&node("name", "", "body"), 100, 0),
+            "name".to_string(),
+            "content is not embedded by default"
         );
         assert_eq!(
-            embedding_text(&node("name", "desc", "body"), 100),
-            "name\ndesc\nbody".to_string()
+            embedding_text(&node("name", "desc", "body"), 100, 0),
+            "name\ndesc".to_string()
         );
         assert_eq!(
-            embedding_text(&node("name", "desc", "body"), 6)
+            embedding_text(&node("name", "desc", "body"), 100, 2),
+            "name\ndesc\nbo".to_string(),
+            "content_chars bounds only the content part"
+        );
+        assert_eq!(
+            embedding_text(&node("name", "desc", "body"), 6, 100)
                 .chars()
                 .count(),
             6
+        );
+        assert_eq!(
+            document_text(&node("name", "desc", "body"), 100, 0, "doc: "),
+            "doc: name\ndesc".to_string()
         );
     }
 

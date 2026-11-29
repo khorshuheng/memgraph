@@ -767,7 +767,11 @@ impl GraphService {
             .unwrap_or(self.paging.default_limit)
             .clamp(1, self.paging.max_limit);
         let offset = offset.unwrap_or(0).max(0);
-        let (vector, degraded) = self.query_vector(text, vector_only).await?;
+        let (vector, degraded) = if filter.mode == SearchMode::Phrase {
+            (None, false)
+        } else {
+            self.query_vector(text, vector_only).await?
+        };
         let mut effective = filter.clone();
         effective.tags = tags;
         effective.vector = vector;
@@ -1115,7 +1119,11 @@ impl GraphService {
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty());
-        let (vector, degraded) = self.query_vector(text, vector_only).await?;
+        let (vector, degraded) = if request.text_mode == SearchMode::Phrase {
+            (None, false)
+        } else {
+            self.query_vector(text, vector_only).await?
+        };
         request.vector = vector;
         match request.select {
             QuerySelect::Nodes => {
@@ -8158,6 +8166,7 @@ mod tests {
             batch_size: 2,
             timeout_secs: 1,
             max_chars: 8000,
+            content_chars: 0,
             document_prefix: String::new(),
             query_prefix: String::new(),
         }
@@ -8262,6 +8271,55 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the node was not re-embedded after the update");
+    }
+
+    #[tokio::test]
+    async fn phrase_mode_stays_text_only() {
+        let (service, repository, mock) = service_with_embedding(false).await;
+        let kind_id = seed_person(&service).await;
+        let phrase = repository
+            .upsert_node_with_tags(
+                &described_node(kind_id, "retry safety", "in one transaction"),
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        repository
+            .upsert_node_with_tags(
+                &described_node(kind_id, "retry something safety", ""),
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        service
+            .backfill_embeddings(None, false, None)
+            .await
+            .unwrap();
+        let before = mock.seen().len();
+
+        let page = service
+            .search(
+                &SearchFilter {
+                    text: Some("retry safety".to_string()),
+                    mode: SearchMode::Phrase,
+                    ..Default::default()
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.hits[0].node.id, phrase.id);
+        assert!(!page.degraded);
+        assert_eq!(
+            mock.seen().len(),
+            before,
+            "a phrase search must not embed the query"
+        );
     }
 
     #[tokio::test]

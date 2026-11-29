@@ -27,6 +27,7 @@ api_key = ""
 batch_size = 16
 timeout_secs = 20
 max_chars = 8000
+content_chars = 0
 document_prefix = ""
 query_prefix = ""
 "#;
@@ -81,6 +82,8 @@ pub struct EmbeddingConfig {
     #[serde(default = "default_embedding_max_chars")]
     pub max_chars: usize,
     #[serde(default)]
+    pub content_chars: usize,
+    #[serde(default)]
     pub document_prefix: String,
     #[serde(default)]
     pub query_prefix: String,
@@ -108,6 +111,7 @@ impl Default for EmbeddingConfig {
             batch_size: default_embedding_batch_size(),
             timeout_secs: default_embedding_timeout(),
             max_chars: default_embedding_max_chars(),
+            content_chars: 0,
             document_prefix: String::new(),
             query_prefix: String::new(),
         }
@@ -141,6 +145,12 @@ impl EmbeddingConfig {
         }
         if self.max_chars < 64 {
             return Err("embedding.max_chars must be at least 64".to_string());
+        }
+        if self.content_chars > self.max_chars {
+            return Err(format!(
+                "embedding.content_chars ({}) must not exceed max_chars ({})",
+                self.content_chars, self.max_chars
+            ));
         }
         Ok(())
     }
